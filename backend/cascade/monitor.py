@@ -1,0 +1,143 @@
+"""Service monitors and exit health checks.
+
+A monitor fetches its URL directly from the entry node (the node's own traffic is never
+routed to exits). If the service is blocked (connection/TLS failure) or slower than
+min_speed_kbps several times in a row, the linked rule is switched to fallback_target
+(stored in Rule.auto_target, the configured target is kept). After several good checks
+in a row the rule returns to its configured target.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .config import settings
+from .models import ExitNode, Monitor, Rule
+from .render import check_proxy_port
+from .state import log
+
+FAILS_TO_SWITCH = 2
+OKS_TO_RETURN = 3
+READ_LIMIT = 2 * 1024 * 1024
+TIMEOUT = 10
+PROBE_URL = "https://www.gstatic.com/generate_204"
+_log = logging.getLogger("cascade.monitor")
+
+
+def _aware(d: datetime | None) -> datetime | None:
+    if d is not None and d.tzinfo is None:
+        return d.replace(tzinfo=timezone.utc)
+    return d
+
+
+async def probe(url: str, proxy: str | None = None, min_speed_kbps: int = 0) -> tuple[str, str]:
+    """-> (state, detail). state: ok | blocked | slow"""
+    t0 = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT, proxy=proxy, follow_redirects=True, verify=True,
+                                     headers={"User-Agent": "Mozilla/5.0"}) as c:
+            async with c.stream("GET", url) as r:
+                ttfb = time.monotonic() - t0
+                got = 0
+                t1 = time.monotonic()
+                async for chunk in r.aiter_bytes():
+                    got += len(chunk)
+                    if got >= READ_LIMIT or time.monotonic() - t1 > TIMEOUT:
+                        break
+                dt = max(time.monotonic() - t1, 0.001)
+    except httpx.ConnectTimeout:
+        return "blocked", "таймаут соединения"
+    except httpx.ConnectError as e:
+        return "blocked", f"ошибка соединения: {e}"
+    except httpx.ReadTimeout:
+        return "blocked", "таймаут чтения (похоже на блокировку по SNI или замедление)"
+    except (httpx.RemoteProtocolError, httpx.ReadError) as e:
+        return "blocked", f"соединение сброшено: {e}"
+    except Exception as e:  # noqa: BLE001
+        return "blocked", f"{type(e).__name__}: {e}"
+    speed = got / 1024 / dt
+    detail = f"HTTP {r.status_code}, ответ {ttfb * 1000:.0f} мс, {got // 1024} КБ, {speed:.0f} КБ/с"
+    if r.status_code >= 500:
+        return "blocked", detail
+    if min_speed_kbps and got > 64 * 1024 and speed < min_speed_kbps:
+        return "slow", detail
+    return "ok", detail
+
+
+async def run_one(s: Session, m: Monitor, force: bool = False) -> None:
+    now = datetime.now(timezone.utc)
+    last = _aware(m.last_check)
+    if not force and last and now - last < timedelta(seconds=m.interval_s):
+        return
+    state, detail = await probe(m.url, min_speed_kbps=m.min_speed_kbps)
+    m.last_check, m.last_detail = now, detail
+    prev = m.state
+    m.state = state
+    if state == "ok":
+        m.ok_count, m.fail_count = m.ok_count + 1, 0
+    else:
+        m.fail_count, m.ok_count = m.fail_count + 1, 0
+    if prev != state:
+        log(s, "monitor", f"«{m.name}»: {prev} → {state} ({detail})")
+
+    rule = s.get(Rule, m.rule_id) if m.rule_id else None
+    if not (m.auto_switch and rule and m.fallback_target):
+        return
+    changed = False
+    if state != "ok" and m.fail_count >= FAILS_TO_SWITCH and rule.auto_target != m.fallback_target \
+            and rule.target != m.fallback_target:
+        rule.auto_target = m.fallback_target
+        log(s, "monitor", f"«{m.name}» недоступен напрямую — правило «{rule.name}» переключено на {m.fallback_target}")
+        changed = True
+    elif state == "ok" and m.ok_count >= OKS_TO_RETURN and rule.auto_target:
+        rule.auto_target = None
+        log(s, "monitor", f"«{m.name}» снова доступен — правило «{rule.name}» вернулось к {rule.target}")
+        changed = True
+    if changed:
+        from .apply import apply
+
+        s.flush()
+        apply(s, f"монитор {m.name}")
+
+
+async def check_exit(s: Session, e: ExitNode) -> dict:
+    if settings.dry_run or not e.host or not e.enabled:
+        return {"status": e.status, "latency_ms": e.latency_ms, "detail": "проверка недоступна"}
+    t0 = time.monotonic()
+    state, detail = await probe(PROBE_URL, proxy=f"http://127.0.0.1:{check_proxy_port(e.id)}")
+    new = "ok" if state == "ok" else "down"
+    e.latency_ms = int((time.monotonic() - t0) * 1000) if new == "ok" else None
+    if new != e.status:
+        log(s, "exit", f"Выход {e.name}: {e.status} → {new} ({detail})")
+    e.status = new
+    return {"status": e.status, "latency_ms": e.latency_ms, "detail": detail}
+
+
+async def loop() -> None:
+    """Background loop: lists, monitors, exit health. Runs inside the panel process."""
+    from . import lists
+    from .apply import apply
+    from .db import session_scope
+
+    await asyncio.sleep(5)
+    tick = 0
+    while True:
+        try:
+            with session_scope() as s:
+                if tick % 10 == 0 and await lists.refresh_due(s):
+                    s.flush()
+                    apply(s, "обновление списков")
+                for m in s.scalars(select(Monitor).where(Monitor.enabled.is_(True))).all():
+                    await run_one(s, m)
+                for e in s.scalars(select(ExitNode).where(ExitNode.enabled.is_(True))).all():
+                    await check_exit(s, e)
+        except Exception:  # noqa: BLE001
+            _log.exception("monitor loop")
+        tick += 1
+        await asyncio.sleep(60)

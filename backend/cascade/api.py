@@ -1,0 +1,597 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import ipaddress
+import json
+import secrets
+from datetime import datetime, timezone
+from typing import Literal
+
+import qrcode
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from . import awg, exits, lists, monitor
+from .apply import apply, preview
+from .auth import COOKIE, SESSION_TTL, ensure_api_token, login, require_admin, set_admin
+from .config import settings
+from .db import get_session
+from .models import Client, Event, ExitNode, Monitor, Rule
+from .state import kv_get, kv_set, log, next_client_ip, node_settings, peer_of, server_side
+
+router = APIRouter(prefix="/api")
+admin = [Depends(require_admin)]
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _auto_apply(s: Session, reason: str) -> dict:
+    s.flush()
+    return apply(s, reason).as_dict()
+
+
+# ------------------------------------------------------------------ auth
+
+class LoginIn(BaseModel):
+    login: str
+    password: str
+
+
+@router.post("/login")
+def api_login(body: LoginIn, request: Request, response: Response, s: Session = Depends(get_session)):
+    token = login(s, request, body.login, body.password)
+    response.set_cookie(COOKIE, token, max_age=SESSION_TTL, httponly=True, samesite="strict",
+                        secure=request.url.scheme == "https", path="/")
+    return {"ok": True}
+
+
+@router.post("/logout")
+def api_logout(response: Response):
+    response.delete_cookie(COOKIE, path="/")
+    return {"ok": True}
+
+
+@router.get("/me", dependencies=admin)
+def api_me(user: str = Depends(require_admin)):
+    return {"user": user}
+
+
+class PasswordIn(BaseModel):
+    login: str = Field(min_length=1)
+    password: str = Field(min_length=10)
+
+
+@router.put("/admin", dependencies=admin)
+def api_set_admin(body: PasswordIn, s: Session = Depends(get_session)):
+    set_admin(s, body.login, body.password)
+    log(s, "auth", "Изменены логин/пароль администратора")
+    return {"ok": True}
+
+
+@router.get("/api-token", dependencies=admin)
+def api_token(s: Session = Depends(get_session)):
+    return {"token": ensure_api_token(s)}
+
+
+# ------------------------------------------------------------------ overview / node
+
+@router.get("/overview", dependencies=admin)
+def overview(s: Session = Depends(get_session)):
+    from .render import compile_rules
+
+    comp = compile_rules(s)
+    events = s.scalars(select(Event).order_by(Event.id.desc()).limit(30)).all()
+    return {
+        "node": node_settings(s),
+        "counts": {
+            "clients": s.scalar(select(func.count()).select_from(Client)),
+            "exits": s.scalar(select(func.count()).select_from(ExitNode)),
+            "rules": s.scalar(select(func.count()).select_from(Rule)),
+            "monitors": s.scalar(select(func.count()).select_from(Monitor)),
+        },
+        "targets": [{"name": t.name, "domains": len(t.domains), "nets": len(t.nets)} for t in comp.ordered()],
+        "warnings": comp.warnings,
+        "events": [{"at": e.at, "kind": e.kind, "text": e.text} for e in events],
+        "dry_run": settings.dry_run,
+    }
+
+
+class NodeIn(BaseModel):
+    public_host: str
+    wan_iface: str
+    awg_port: int = Field(ge=1, le=65535)
+    awg_subnet: str
+    upstream_dns: list[str]
+    mtu: str = awg.DEFAULT_MTU
+    block_quic_via_exits: bool = True
+    install_url: str = ""
+
+
+@router.get("/node", dependencies=admin)
+def get_node(s: Session = Depends(get_session)):
+    return node_settings(s)
+
+
+@router.put("/node", dependencies=admin)
+def put_node(body: NodeIn, s: Session = Depends(get_session)):
+    cur = node_settings(s)
+    try:
+        net = ipaddress.ip_network(body.awg_subnet, strict=False)
+    except ValueError:
+        raise HTTPException(400, "Неверная подсеть") from None
+    if net.version != 4 or net.prefixlen > 29:
+        raise HTTPException(400, "Нужна IPv4-подсеть не меньше /29")
+    if str(net) != str(ipaddress.ip_network(cur["awg_subnet"], strict=False)) and s.scalar(
+            select(func.count()).select_from(Client)):
+        raise HTTPException(400, "Подсеть нельзя менять, пока есть клиенты")
+    for d in body.upstream_dns:
+        ipaddress.ip_address(d)
+    data = body.model_dump()
+    data["awg_subnet"] = str(net)
+    kv_set(s, "node", {**cur, **data})
+    log(s, "settings", "Изменены настройки узла")
+    return {"node": node_settings(s), "apply": _auto_apply(s, "настройки узла")}
+
+
+# ------------------------------------------------------------------ AWG params
+
+@router.get("/awg", dependencies=admin)
+def get_awg(s: Session = Depends(get_session)):
+    ss = server_side(s)
+    return {"params": ss.params, "public_key": ss.public_key, "protocol_version": awg.PROTOCOL_VERSION,
+            "shared_keys": awg.SHARED_KEYS, "client_keys": awg.CLIENT_KEYS}
+
+
+@router.put("/awg", dependencies=admin)
+def put_awg(params: dict[str, str], s: Session = Depends(get_session)):
+    p = {k: str(params.get(k, "")) for k in awg.ORDER}
+    try:
+        awg.validate_params(p)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    kv_set(s, "awg_params", p)
+    log(s, "awg", "Изменены параметры AmneziaWG — клиентам нужно выдать конфиги заново")
+    return {"apply": _auto_apply(s, "параметры AWG")}
+
+
+@router.post("/awg/regenerate", dependencies=admin)
+def regen_awg(s: Session = Depends(get_session)):
+    kv_set(s, "awg_params", awg.gen_params())
+    log(s, "awg", "Параметры AmneziaWG сгенерированы заново — все клиентские конфиги устарели")
+    return {"apply": _auto_apply(s, "новые параметры AWG")}
+
+
+# ------------------------------------------------------------------ clients
+
+def client_out(c: Client) -> dict:
+    return {"id": c.id, "name": c.name, "enabled": c.enabled, "ip": c.ip, "public_key": c.public_key,
+            "note": c.note, "overrides": c.overrides or {}, "created_at": c.created_at}
+
+
+class ClientIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    note: str = ""
+
+
+class ClientPatch(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+    note: str | None = None
+    overrides: dict[str, str] | None = None
+
+
+@router.get("/clients", dependencies=admin)
+def list_clients(s: Session = Depends(get_session)):
+    return [client_out(c) for c in s.scalars(select(Client).order_by(Client.id)).all()]
+
+
+@router.post("/clients", dependencies=admin)
+def create_client(body: ClientIn, s: Session = Depends(get_session)):
+    kp = awg.KeyPair.new()
+    c = Client(name=body.name, note=body.note, ip=next_client_ip(s), private_key=kp.private, public_key=kp.public,
+               psk=awg.gen_psk(), overrides={})
+    s.add(c)
+    s.flush()
+    log(s, "client", f"Добавлен клиент {c.name} ({c.ip})")
+    return {"client": client_out(c), "apply": _auto_apply(s, f"клиент {c.name}")}
+
+
+def _client(s: Session, cid: int) -> Client:
+    c = s.get(Client, cid)
+    if not c:
+        raise HTTPException(404, "Клиент не найден")
+    return c
+
+
+@router.patch("/clients/{cid}", dependencies=admin)
+def patch_client(cid: int, body: ClientPatch, s: Session = Depends(get_session)):
+    c = _client(s, cid)
+    if body.name is not None:
+        c.name = body.name
+    if body.note is not None:
+        c.note = body.note
+    if body.overrides is not None:
+        c.overrides = {k: v for k, v in body.overrides.items() if k in awg.CLIENT_KEYS and v != ""}
+    need_apply = body.enabled is not None and body.enabled != c.enabled
+    if body.enabled is not None:
+        c.enabled = body.enabled
+    res = _auto_apply(s, f"клиент {c.name}") if need_apply else None
+    return {"client": client_out(c), "apply": res}
+
+
+@router.delete("/clients/{cid}", dependencies=admin)
+def delete_client(cid: int, s: Session = Depends(get_session)):
+    c = _client(s, cid)
+    s.delete(c)
+    log(s, "client", f"Удалён клиент {c.name}")
+    return {"apply": _auto_apply(s, f"удалён клиент {c.name}")}
+
+
+@router.get("/clients/{cid}/config", dependencies=admin)
+def client_config(cid: int, s: Session = Depends(get_session)):
+    c = _client(s, cid)
+    ss = server_side(s)
+    if ss.host == "0.0.0.0":
+        raise HTTPException(400, "Не задан публичный адрес узла (Настройки → Публичный адрес)")
+    peer = peer_of(c)
+    return {"conf": awg.client_conf(ss, peer), "vpn_link": awg.vpn_link(ss, peer, c.name),
+            "filename": f"{c.name}.conf"}
+
+
+@router.get("/clients/{cid}/qr.png", dependencies=admin)
+def client_qr(cid: int, kind: Literal["vpn", "conf"] = "vpn", s: Session = Depends(get_session)):
+    cfg = client_config(cid, s)
+    data = cfg["vpn_link"] if kind == "vpn" else cfg["conf"]
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, box_size=6, border=2)
+    qr.add_data(data)
+    qr.make(fit=True)
+    buf = io.BytesIO()
+    qr.make_image().save(buf, format="PNG")
+    return Response(buf.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+# ------------------------------------------------------------------ exits
+
+def _tls_pin() -> str:
+    """sha256 of the panel certificate's public key, for curl --pinnedpubkey on the exit node."""
+    p = settings.data_dir / "tls" / "cert.pem"
+    if not p.exists():
+        return ""
+    cert = x509.load_pem_x509_certificate(p.read_bytes())
+    spki = cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return base64.b64encode(hashlib.sha256(spki).digest()).decode()
+
+
+def join_command(s: Session, e: ExitNode) -> str:
+    node = node_settings(s)
+    scheme = "https" if (settings.data_dir / "tls" / "cert.pem").exists() else "http"
+    url = f"{scheme}://{node['public_host']}:{settings.port}{settings.base_path}"
+    tok = base64.urlsafe_b64encode(json.dumps({"u": url, "t": e.join_token, "p": _tls_pin()}).encode()).decode()
+    install = node.get("install_url") or "https://YOUR-REPO/install.sh"
+    return f"curl -fsSL {install} | sudo bash -s -- exit --join {tok}"
+
+
+def exit_out(s: Session, e: ExitNode) -> dict:
+    return {"id": e.id, "name": e.name, "host": e.host, "transport": e.transport, "port": e.port,
+            "sni": e.params.get("sni", ""), "enabled": e.enabled, "status": e.status, "latency_ms": e.latency_ms,
+            "joined_at": e.joined_at, "last_seen": e.last_seen,
+            "join_command": join_command(s, e) if e.join_token else None}
+
+
+class ExitIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    transport: Literal["vless_reality", "hysteria2"] = "vless_reality"
+    port: int | None = Field(default=None, ge=1, le=65535)
+    sni: str = ""
+
+
+class ExitPatch(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+    host: str | None = None
+
+
+@router.get("/exits/transports", dependencies=admin)
+def transports():
+    return exits.TRANSPORTS
+
+
+@router.get("/exits", dependencies=admin)
+def list_exits(s: Session = Depends(get_session)):
+    return [exit_out(s, e) for e in s.scalars(select(ExitNode).order_by(ExitNode.id)).all()]
+
+
+@router.post("/exits", dependencies=admin)
+def create_exit(body: ExitIn, s: Session = Depends(get_session)):
+    if not node_settings(s)["public_host"]:
+        raise HTTPException(400, "Сначала задайте публичный адрес входного узла в настройках")
+    e = ExitNode(name=body.name, transport=body.transport, port=body.port or exits.DEFAULT_PORTS[body.transport],
+                 params=exits.gen_params(body.transport, body.sni), join_token=secrets.token_urlsafe(24))
+    s.add(e)
+    s.flush()
+    log(s, "exit", f"Создан выход {e.name} ({e.transport}), ожидает подключения")
+    return exit_out(s, e)
+
+
+def _exit(s: Session, eid: int) -> ExitNode:
+    e = s.get(ExitNode, eid)
+    if not e:
+        raise HTTPException(404, "Выход не найден")
+    return e
+
+
+@router.patch("/exits/{eid}", dependencies=admin)
+def patch_exit(eid: int, body: ExitPatch, s: Session = Depends(get_session)):
+    e = _exit(s, eid)
+    if body.name is not None:
+        e.name = body.name
+    if body.host is not None:
+        e.host = body.host.strip()
+    if body.enabled is not None:
+        e.enabled = body.enabled
+    return {"exit": exit_out(s, e), "apply": _auto_apply(s, f"выход {e.name}")}
+
+
+@router.post("/exits/{eid}/rejoin", dependencies=admin)
+def rejoin_exit(eid: int, s: Session = Depends(get_session)):
+    """New join token (to reinstall the exit on the same or another VPS)."""
+    e = _exit(s, eid)
+    e.join_token = secrets.token_urlsafe(24)
+    return exit_out(s, e)
+
+
+@router.delete("/exits/{eid}", dependencies=admin)
+def delete_exit(eid: int, s: Session = Depends(get_session)):
+    e = _exit(s, eid)
+    used = s.scalars(select(Rule).where((Rule.target == f"exit:{eid}") | (Rule.auto_target == f"exit:{eid}"))).all()
+    if used:
+        raise HTTPException(400, "Выход используется в правилах: " + ", ".join(r.name for r in used))
+    s.delete(e)
+    log(s, "exit", f"Удалён выход {e.name}")
+    return {"apply": _auto_apply(s, f"удалён выход {e.name}")}
+
+
+@router.post("/exits/{eid}/check", dependencies=admin)
+async def check_exit(eid: int, s: Session = Depends(get_session)):
+    e = _exit(s, eid)
+    return await monitor.check_exit(s, e)
+
+
+class JoinIn(BaseModel):
+    token: str
+    host: str = ""
+
+
+@router.post("/join")
+def join(body: JoinIn, request: Request, s: Session = Depends(get_session)):
+    """Called by install.sh on a new exit node. One-time token -> exit config."""
+    e = s.scalar(select(ExitNode).where(ExitNode.join_token == body.token))
+    if e is None:
+        raise HTTPException(403, "Токен недействителен или уже использован")
+    host = body.host.strip() or (request.client.host if request.client else "")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not host or "/" in host or " " in host:
+            raise HTTPException(400, "Не удалось определить адрес выхода") from None
+    e.host, e.join_token, e.joined_at, e.status = host, None, now(), "pending"
+    log(s, "exit", f"Выход {e.name} подключён с адреса {host}")
+    _auto_apply(s, f"подключён выход {e.name}")
+    return {"id": e.id, "name": e.name, "agent_secret": e.params["agent_secret"], "port": e.port,
+            "transport": e.transport, "singbox": exits.exit_singbox_config(e.transport, e.port, e.params)}
+
+
+class HeartbeatIn(BaseModel):
+    id: int
+    secret: str
+    version: str = ""
+
+
+@router.post("/exit/heartbeat")
+def heartbeat(body: HeartbeatIn, s: Session = Depends(get_session)):
+    e = s.get(ExitNode, body.id)
+    if e is None or not secrets.compare_digest(body.secret, e.params.get("agent_secret", "")):
+        raise HTTPException(403, "forbidden")
+    e.last_seen = now()
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ rules
+
+def rule_out(r: Rule) -> dict:
+    from .render import parse_entries
+
+    doms, nets = parse_entries(r.value if r.kind != "list" else r.list_cache)
+    return {"id": r.id, "name": r.name, "kind": r.kind, "value": r.value, "list_url": r.list_url,
+            "list_updated": r.list_updated, "target": r.target, "auto_target": r.auto_target,
+            "priority": r.priority, "enabled": r.enabled, "domains": len(doms), "nets": len(nets)}
+
+
+class RuleIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    kind: Literal["domain", "cidr", "list"] = "domain"
+    value: str = ""
+    list_url: str = ""
+    target: str = "direct"
+    priority: int = 100
+    enabled: bool = True
+
+
+def _check_target(s: Session, t: str) -> None:
+    if t in ("direct", "block"):
+        return
+    if t.startswith("exit:") and t[5:].isdigit() and s.get(ExitNode, int(t[5:])):
+        return
+    raise HTTPException(400, f"Неизвестная цель {t}")
+
+
+@router.get("/rules", dependencies=admin)
+def list_rules(s: Session = Depends(get_session)):
+    return [rule_out(r) for r in s.scalars(select(Rule).order_by(Rule.priority, Rule.id)).all()]
+
+
+@router.post("/rules", dependencies=admin)
+async def create_rule(body: RuleIn, s: Session = Depends(get_session)):
+    _check_target(s, body.target)
+    r = Rule(**body.model_dump())
+    s.add(r)
+    s.flush()
+    if r.kind == "list" and r.list_url:
+        await lists.refresh_rule(s, r)
+    log(s, "rule", f"Добавлено правило {r.name} → {r.target}")
+    return {"rule": rule_out(r), "apply": _auto_apply(s, f"правило {r.name}")}
+
+
+@router.put("/rules/{rid}", dependencies=admin)
+async def update_rule(rid: int, body: RuleIn, s: Session = Depends(get_session)):
+    r = s.get(Rule, rid)
+    if not r:
+        raise HTTPException(404, "Правило не найдено")
+    _check_target(s, body.target)
+    url_changed = body.list_url != r.list_url
+    for k, v in body.model_dump().items():
+        setattr(r, k, v)
+    if r.kind == "list" and r.list_url and (url_changed or not r.list_cache):
+        await lists.refresh_rule(s, r)
+    return {"rule": rule_out(r), "apply": _auto_apply(s, f"правило {r.name}")}
+
+
+@router.post("/rules/{rid}/refresh", dependencies=admin)
+async def refresh_rule(rid: int, s: Session = Depends(get_session)):
+    r = s.get(Rule, rid)
+    if not r or r.kind != "list":
+        raise HTTPException(404, "Правило-список не найдено")
+    await lists.refresh_rule(s, r)
+    return {"rule": rule_out(r), "apply": _auto_apply(s, f"обновлён список {r.name}")}
+
+
+@router.post("/rules/{rid}/reset-auto", dependencies=admin)
+def reset_auto(rid: int, s: Session = Depends(get_session)):
+    r = s.get(Rule, rid)
+    if not r:
+        raise HTTPException(404, "Правило не найдено")
+    r.auto_target = None
+    return {"rule": rule_out(r), "apply": _auto_apply(s, f"сброс автопереключения {r.name}")}
+
+
+@router.delete("/rules/{rid}", dependencies=admin)
+def delete_rule(rid: int, s: Session = Depends(get_session)):
+    r = s.get(Rule, rid)
+    if not r:
+        raise HTTPException(404, "Правило не найдено")
+    s.delete(r)
+    log(s, "rule", f"Удалено правило {r.name}")
+    return {"apply": _auto_apply(s, f"удалено правило {r.name}")}
+
+
+# ------------------------------------------------------------------ monitors
+
+def monitor_out(m: Monitor) -> dict:
+    return {c.name: getattr(m, c.name) for c in Monitor.__table__.columns}
+
+
+class MonitorIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    url: str = Field(pattern=r"^https?://")
+    rule_id: int | None = None
+    fallback_target: str = ""
+    interval_s: int = Field(default=300, ge=60)
+    min_speed_kbps: int = Field(default=0, ge=0)
+    auto_switch: bool = True
+    enabled: bool = True
+
+
+@router.get("/monitors", dependencies=admin)
+def list_monitors(s: Session = Depends(get_session)):
+    return [monitor_out(m) for m in s.scalars(select(Monitor).order_by(Monitor.id)).all()]
+
+
+@router.post("/monitors", dependencies=admin)
+def create_monitor(body: MonitorIn, s: Session = Depends(get_session)):
+    if body.fallback_target:
+        _check_target(s, body.fallback_target)
+    m = Monitor(**body.model_dump())
+    s.add(m)
+    s.flush()
+    return monitor_out(m)
+
+
+@router.put("/monitors/{mid}", dependencies=admin)
+def update_monitor(mid: int, body: MonitorIn, s: Session = Depends(get_session)):
+    m = s.get(Monitor, mid)
+    if not m:
+        raise HTTPException(404, "Монитор не найден")
+    if body.fallback_target:
+        _check_target(s, body.fallback_target)
+    for k, v in body.model_dump().items():
+        setattr(m, k, v)
+    return monitor_out(m)
+
+
+@router.delete("/monitors/{mid}", dependencies=admin)
+def delete_monitor(mid: int, s: Session = Depends(get_session)):
+    m = s.get(Monitor, mid)
+    if not m:
+        raise HTTPException(404, "Монитор не найден")
+    s.delete(m)
+    return {"ok": True}
+
+
+@router.post("/monitors/{mid}/run", dependencies=admin)
+async def run_monitor(mid: int, s: Session = Depends(get_session)):
+    m = s.get(Monitor, mid)
+    if not m:
+        raise HTTPException(404, "Монитор не найден")
+    await monitor.run_one(s, m, force=True)
+    return monitor_out(m)
+
+
+# ------------------------------------------------------------------ apply / misc
+
+@router.post("/apply", dependencies=admin)
+def api_apply(s: Session = Depends(get_session)):
+    return apply(s, "вручную").as_dict()
+
+
+@router.get("/preview", dependencies=admin)
+def api_preview(s: Session = Depends(get_session)):
+    return preview(s)
+
+
+@router.get("/events", dependencies=admin)
+def api_events(limit: int = 200, s: Session = Depends(get_session)):
+    rows = s.scalars(select(Event).order_by(Event.id.desc()).limit(min(limit, 1000))).all()
+    return [{"at": e.at, "kind": e.kind, "text": e.text} for e in rows]
+
+
+@router.get("/backup", dependencies=admin)
+def backup(s: Session = Depends(get_session)):
+    """Whole node state as JSON (contains private keys - keep it safe)."""
+    from .backup import dump
+
+    data = dump(s)
+    stamp = now().strftime("%Y%m%d-%H%M")
+    return Response(json.dumps(data, ensure_ascii=False, indent=1, default=str), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="cascade-backup-{stamp}.json"'})
+
+
+@router.post("/restore", dependencies=admin)
+async def restore(request: Request, s: Session = Depends(get_session)):
+    from .backup import load
+
+    data = await request.json()
+    load(s, data)
+    log(s, "backup", "Состояние восстановлено из резервной копии")
+    return {"apply": _auto_apply(s, "восстановление")}
+
+
+def get_kv(s: Session, key: str):  # used by tests
+    return kv_get(s, key)
