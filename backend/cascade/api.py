@@ -517,7 +517,7 @@ class RuleIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     kind: Literal["domain", "cidr", "list"] = "domain"
     value: str = ""
-    list_url: str = ""
+    list_url: str = Field(default="", max_length=20000)  # one or more links, one per line
     target: str = "direct"
     priority: int = 100
     enabled: bool = True
@@ -534,6 +534,28 @@ def _check_target(s: Session, t: str) -> None:
 @router.get("/rules", dependencies=admin)
 def list_rules(s: Session = Depends(get_session)):
     return [rule_out(r) for r in s.scalars(select(Rule).order_by(Rule.priority, Rule.id)).all()]
+
+
+@router.get("/lists/iplist", dependencies=admin)
+async def iplist_catalog(refresh: bool = False, s: Session = Depends(get_session)):
+    """Groups and sites of iplist.opencck.org for the rule form."""
+    try:
+        groups = await lists.iplist_catalog(s, force=refresh)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"iplist.opencck.org недоступен: {e}") from None
+    return {"source": lists.IPLIST, "groups": groups}
+
+
+class IplistIn(BaseModel):
+    groups: list[str] = []
+    sites: list[str] = []
+
+
+@router.post("/lists/iplist/urls", dependencies=admin)
+def iplist_urls(body: IplistIn):
+    if not body.groups and not body.sites:
+        raise HTTPException(400, "Выберите группу или сайт")
+    return {"list_url": "\n".join(lists.iplist_urls(body.groups, body.sites))}
 
 
 @router.post("/rules", dependencies=admin)
