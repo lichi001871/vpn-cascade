@@ -138,7 +138,7 @@ async def check_exit(s: Session, e: ExitNode) -> dict:
 
 async def loop() -> None:
     """Background loop: lists, monitors, exit health. Runs inside the panel process."""
-    from . import lists
+    from . import endpoints, lists
     from .apply import apply
     from .db import session_scope
 
@@ -152,6 +152,8 @@ async def loop() -> None:
                     apply(s, "обновление списков")
                 for m in s.scalars(select(Monitor).where(Monitor.enabled.is_(True))).all():
                     await run_one(s, m)
+                if tick % endpoints.CHECK_EVERY_TICKS == 0:
+                    await endpoints.refresh(s)  # exits given by a name whose address changed
                 for e in s.scalars(select(ExitNode).where(ExitNode.enabled.is_(True))).all():
                     await check_exit(s, e)
         except Exception:  # noqa: BLE001
