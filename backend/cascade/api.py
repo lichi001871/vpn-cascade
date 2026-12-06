@@ -382,8 +382,9 @@ def create_exit(body: ExitIn, s: Session = Depends(get_session)):
         raise HTTPException(400, "Сначала задайте публичный адрес входного узла в настройках")
     if exits.is_external(body.transport):
         # a ready server: nothing to install, it is connected right away by its client link / key
-        params, host, port, summary = _external(s, body.transport, body.link)
-        e = ExitNode(name=body.name, transport=body.transport, port=port, host=host, params=params,
+        transport = exits.ready_transport(body.transport, body.link)
+        params, host, port, summary = _external(s, transport, body.link)
+        e = ExitNode(name=body.name, transport=transport, port=port, host=host, params=params,
                      join_token=None, joined_at=now(), status="pending")
         s.add(e)
         s.flush()
@@ -414,6 +415,7 @@ def patch_exit(eid: int, body: ExitPatch, s: Session = Depends(get_session)):
     if body.enabled is not None:
         e.enabled = body.enabled
     if body.link is not None and exits.is_external(e.transport) and body.link.strip() != e.params.get("link"):
+        e.transport = exits.ready_transport(e.transport, body.link)
         params, host, port, summary = _external(s, e.transport, body.link, e.id)
         keep = {k: v for k, v in (e.params or {}).items() if k in ("always_nets", "ru_fallback")}
         e.params = {**params, **keep}

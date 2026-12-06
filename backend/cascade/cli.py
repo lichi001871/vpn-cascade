@@ -105,7 +105,9 @@ def cmd_exit_add(args) -> int:
 
         with session_scope() as s:
             try:
-                params, host, port, summary = _external(s, args.transport, sys.stdin.read())
+                text = sys.stdin.read()
+                args.transport = exits.ready_transport(args.transport, text)
+                params, host, port, summary = _external(s, args.transport, text)
             except HTTPException as err:
                 _out(args, {"ok": False, "error": err.detail}, err.detail)
                 return 2

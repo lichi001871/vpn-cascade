@@ -66,7 +66,8 @@
       </label>
       <template v-if="form.transport === 'amneziawg_import'">
         <p class="muted small">Сервер, на котором уже работает AmneziaWG или WireGuard (поставленный приложением AmneziaVPN, wg-easy, вручную…), подключается как выход: входной узел становится его клиентом. На сервер ничего не устанавливается.
-          Выдайте на сервере отдельный ключ для входного узла (в AmneziaVPN: «Поделиться» → ключ vpn:// или файл конфигурации) и не используйте его на других устройствах.</p>
+          Выдайте на сервере отдельный ключ для входного узла (в AmneziaVPN: «Поделиться» → ключ vpn:// или файл конфигурации) и не используйте его на других устройствах.
+          Если в ключе vpn:// окажется Xray, панель сама подключит его как сервер Xray.</p>
         <label class="f"><span>Ключ vpn:// или содержимое файла .conf</span>
           <textarea v-model="form.link" rows="8" style="width: 100%; font-family: monospace; font-size: 12px" placeholder="vpn://…&#10;или&#10;[Interface]&#10;PrivateKey = …&#10;Address = 10.8.1.5/32&#10;…&#10;[Peer]&#10;PublicKey = …&#10;Endpoint = сервер:порт"></textarea></label>
         <div class="row">
@@ -75,10 +76,11 @@
         </div>
       </template>
       <template v-else-if="form.transport === 'xray'">
-        <p class="muted small">Сервер с уже установленным Xray (3x-ui, Marzban, свой конфиг) подключается по клиентской ссылке, на него ничего не устанавливается.
-          Подходят VLESS (TCP, WebSocket, gRPC, HTTPUpgrade; TLS или Reality), VMess, Trojan, Shadowsocks и Hysteria2. XHTTP не поддерживается: на входном узле работает sing-box.</p>
-        <label class="f"><span>Ссылка на подключение</span>
-          <textarea v-model="form.link" rows="4" style="width: 100%; font-family: monospace; font-size: 12px" placeholder="vless://…@сервер:443?type=tcp&security=reality&pbk=…"></textarea></label>
+        <p class="muted small">Сервер с уже установленным Xray (AmneziaVPN, 3x-ui, Marzban, свой конфиг) подключается по клиентскому ключу или ссылке, на него ничего не устанавливается.
+          Подходят ключ vpn:// из AmneziaVPN («Поделиться» → XRay), ссылки vless://, vmess://, trojan://, ss://, hysteria2:// и JSON-конфигурация клиента Xray.
+          Протоколы: VLESS (TCP, WebSocket, gRPC, HTTPUpgrade; TLS или Reality), VMess, Trojan, Shadowsocks, Hysteria2. XHTTP не поддерживается: на входном узле работает sing-box.</p>
+        <label class="f"><span>Ключ vpn://, ссылка или JSON-конфигурация</span>
+          <textarea v-model="form.link" rows="5" style="width: 100%; font-family: monospace; font-size: 12px" placeholder="vpn://…&#10;или&#10;vless://…@сервер:443?type=tcp&security=reality&pbk=…"></textarea></label>
         <div class="row">
           <button class="primary" :disabled="busy" @click="create">Подключить</button>
           <button @click="form = null">Отмена</button>
@@ -123,7 +125,7 @@
     <div class="modal">
       <h2>Выход «{{ settingsFor.name }}»</h2>
       <label class="f"><span>Имя</span><input v-model="settingsForm.name" /></label>
-      <label v-if="settingsFor.external" class="f"><span>{{ settingsFor.transport === 'xray' ? 'Ссылка на подключение к серверу Xray' : 'Ключ vpn:// или конфигурация клиента' }}</span>
+      <label v-if="settingsFor.external" class="f"><span>{{ settingsFor.transport === 'xray' ? 'Ключ vpn://, ссылка или JSON-конфигурация сервера Xray' : 'Ключ vpn:// или конфигурация клиента' }}</span>
         <textarea v-model="settingsForm.link" :rows="settingsFor.transport === 'xray' ? 3 : 8" style="width: 100%; font-family: monospace; font-size: 12px"></textarea></label>
 
       <label class="check"><input type="checkbox" v-model="settingsForm.default_route" /> <b>Весь трафик через этот выход</b></label>

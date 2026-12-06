@@ -108,10 +108,19 @@ def parse(link: str) -> tuple[dict, str]:
     """-> (sing-box outbound without tag, name from the link)."""
     link = link.strip()
     scheme = link.split("://", 1)[0].lower() if "://" in link else ""
+    if scheme == "vpn":
+        return _amnezia_key(link)
+    if link.startswith("{"):
+        try:
+            cfg = json.loads(link)
+        except ValueError:
+            raise LinkError("не удалось разобрать JSON-конфигурацию Xray") from None
+        return from_xray_config(cfg), ""
     if scheme == "vmess":
         return _vmess(link)
     if scheme not in ("vless", "trojan", "ss", "hysteria2", "hy2"):
-        raise LinkError("нужна ссылка vless://, vmess://, trojan://, ss:// или hysteria2://")
+        raise LinkError("нужна ссылка vless://, vmess://, trojan://, ss://, hysteria2://, ключ vpn:// из AmneziaVPN "
+                        "или JSON-конфигурация клиента Xray")
     u = urlsplit(link)
     name = unquote(u.fragment)
     q = _q(u.query)
@@ -201,3 +210,157 @@ def summary(ob: dict) -> str:
     elif ob["type"] in ("vless", "vmess", "trojan"):
         parts.append("TCP")
     return " · ".join(parts)
+
+
+# ------------------------------------------------------------------ Xray JSON configs and Amnezia keys
+
+XRAY_PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks")
+
+
+def _first(v):
+    return v[0] if isinstance(v, list) and v else (v if isinstance(v, dict) else {})
+
+
+def from_xray_outbound(o: dict) -> dict:
+    """One Xray client outbound (protocol vless/vmess/trojan/shadowsocks) -> sing-box outbound."""
+    proto = o.get("protocol")
+    st = o.get("settings") or {}
+    if proto in ("vless", "vmess"):
+        # classic layout settings.vnext[0].users[0]; newer Xray also allows settings.{address,port,id}
+        srv = _first(st.get("vnext")) or st
+        user = _first(srv.get("users")) or srv
+        host, port, uid = srv.get("address"), srv.get("port"), user.get("id")
+    elif proto in ("trojan", "shadowsocks"):
+        srv = _first(st.get("servers")) or st
+        user = srv
+        host, port, uid = srv.get("address"), srv.get("port"), srv.get("password")
+    else:
+        raise LinkError(f"протокол Xray «{proto}» не поддерживается")
+    if not host or not uid:
+        raise LinkError("в конфигурации Xray нет адреса сервера или идентификатора пользователя")
+    port = _port(port)
+
+    ss = o.get("streamSettings") or {}
+    net = (ss.get("network") or "tcp").lower()
+    sec = (ss.get("security") or "none").lower()
+    q: dict[str, str] = {"type": net, "security": sec}
+    t = ss.get("tlsSettings") if sec == "tls" else ss.get("realitySettings") if sec == "reality" else {}
+    t = t or {}
+    if sec in ("tls", "reality"):
+        q["sni"] = t.get("serverName") or ""
+        q["fp"] = t.get("fingerprint") or ""
+        if t.get("alpn"):
+            q["alpn"] = ",".join(t["alpn"]) if isinstance(t["alpn"], list) else str(t["alpn"])
+        if t.get("allowInsecure"):
+            q["allowInsecure"] = "1"
+    if sec == "reality":
+        q["pbk"] = t.get("publicKey") or t.get("password") or ""
+        q["sid"] = t.get("shortId") or ""
+    if net in ("tcp", "raw"):
+        hdr = ((ss.get("tcpSettings") or ss.get("rawSettings") or {}).get("header") or {}).get("type") or "none"
+        q["headerType"] = hdr
+    elif net == "ws":
+        w = ss.get("wsSettings") or {}
+        q["path"] = w.get("path") or "/"
+        q["host"] = w.get("host") or (w.get("headers") or {}).get("Host") or ""
+    elif net == "grpc":
+        q["serviceName"] = (ss.get("grpcSettings") or {}).get("serviceName") or ""
+    elif net == "httpupgrade":
+        h = ss.get("httpupgradeSettings") or {}
+        q["path"], q["host"] = h.get("path") or "/", h.get("host") or ""
+    elif net in ("http", "h2"):
+        h = ss.get("httpSettings") or {}
+        q["path"] = h.get("path") or "/"
+        q["host"] = ",".join(h.get("host") or [])
+
+    if proto == "vless":
+        if (user.get("encryption") or "none") != "none":
+            raise LinkError("VLESS с encryption (не none) поддерживает только Xray")
+        ob = {"type": "vless", "server": host, "server_port": port, "uuid": uid, "packet_encoding": "xudp"}
+        if user.get("flow"):
+            ob["flow"] = str(user["flow"]).replace("-udp443", "")
+    elif proto == "vmess":
+        ob = {"type": "vmess", "server": host, "server_port": port, "uuid": uid,
+              "security": user.get("security") or "auto", "alter_id": int(user.get("alterId") or 0),
+              "packet_encoding": "xudp"}
+    elif proto == "trojan":
+        ob = {"type": "trojan", "server": host, "server_port": port, "password": uid}
+    else:
+        return {"type": "shadowsocks", "server": host, "server_port": port,
+                "method": srv.get("method") or "", "password": uid}
+    return _common(ob, q, host)
+
+
+def from_xray_config(cfg: dict) -> dict:
+    """Full Xray client config (as Xray / AmneziaVPN keep it) -> sing-box outbound of its proxy outbound."""
+    obs = cfg.get("outbounds") if isinstance(cfg, dict) else None
+    if not isinstance(obs, list):
+        raise LinkError("в конфигурации Xray нет outbounds")
+    for o in obs:
+        if isinstance(o, dict) and o.get("protocol") in XRAY_PROTOCOLS:
+            return from_xray_outbound(o)
+    raise LinkError("в конфигурации Xray нет исходящего подключения VLESS, VMess, Trojan или Shadowsocks")
+
+
+def _amnezia_key(key: str) -> tuple[dict, str]:
+    """AmneziaVPN key vpn://… with an Xray container (amnezia-xray, amnezia-ssxray)."""
+    from .awgimport import ImportError_, decode_key
+
+    try:
+        data = decode_key(key)
+    except ImportError_ as e:
+        raise LinkError(str(e)) from None
+    if data.get("api_config") or data.get("auth_data") or data.get("api_key"):
+        raise LinkError("это ключ сервиса Amnezia (Amnezia Free / Premium): подключить можно только свой сервер")
+    default = data.get("defaultContainer")
+    containers = sorted(data.get("containers") or [], key=lambda c: c.get("container") != default)
+    host = data.get("hostName") or ""
+    for c in containers:
+        for proto in ("xray", "ssxray"):
+            srv = c.get(proto)
+            if not isinstance(srv, dict):
+                continue
+            last = srv.get("last_config")
+            if isinstance(last, str):
+                if host:
+                    last = last.replace("$SERVER_IP_ADDRESS", host)
+                try:
+                    last = json.loads(last)
+                except ValueError:
+                    continue
+            if not isinstance(last, dict):
+                continue
+            cfg = last if "outbounds" in last else last.get("config")
+            if isinstance(cfg, str):
+                try:
+                    cfg = json.loads(cfg)
+                except ValueError:
+                    continue
+            if isinstance(cfg, dict) and "outbounds" in cfg:
+                return from_xray_config(cfg), data.get("description") or ""
+    kinds = [str(c.get("container")) for c in containers]
+    if any("awg" in k or "wireguard" in k for k in kinds):
+        raise LinkError("в ключе сервер AmneziaWG/WireGuard: подключите его как «Готовый сервер AmneziaWG»")
+    if any("xray" in k for k in kinds):
+        raise LinkError("в ключе нет данных клиента. Похоже, это ключ полного доступа к серверу: в AmneziaVPN "
+                        "выберите «Поделиться» → протокол XRay → ключ для подключения")
+    raise LinkError(f"в ключе нет Xray (есть: {', '.join(kinds) or 'ничего'})")
+
+
+def key_kind(text: str) -> str | None:
+    """For a vpn:// key: which ready-server transport it holds ("xray" / "amneziawg_import"), else None."""
+    if not text.strip().lower().startswith("vpn://"):
+        return None
+    from .awgimport import ImportError_, decode_key
+
+    try:
+        data = decode_key(text)
+    except ImportError_:
+        return None
+    default = data.get("defaultContainer")
+    for c in sorted(data.get("containers") or [], key=lambda c: c.get("container") != default):
+        if any(isinstance(c.get(p), dict) and c[p].get("last_config") for p in ("awg", "wireguard")):
+            return "amneziawg_import"
+        if any(isinstance(c.get(p), dict) and c[p].get("last_config") for p in ("xray", "ssxray")):
+            return "xray"
+    return None

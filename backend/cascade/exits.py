@@ -19,7 +19,7 @@ TRANSPORTS = {
     "vless_reality": "VLESS + Reality (TCP, маскировка под TLS чужого сайта)",
     "hysteria2": "Hysteria2 (QUIC/UDP, для каналов с потерями)",
     "amneziawg": "AmneziaWG 3.1 (UDP, через ядро — самый быстрый)",
-    "xray": "Готовый сервер Xray / V2Ray по ссылке (vless://, vmess://, trojan://, ss://, hysteria2://)",
+    "xray": "Готовый сервер Xray по ключу vpn:// из AmneziaVPN или ссылке (vless://, vmess://, trojan://, ss://, hysteria2://)",
     "amneziawg_import": "Готовый сервер AmneziaWG / WireGuard по ключу vpn:// или конфигу",
 }
 # exits that are not installed by us: a ready server connected by its client link / config
@@ -71,6 +71,16 @@ def external_params(transport: str, text: str) -> tuple[dict, str, int, str]:
         return ({"link": text, "import": {"conf": r["conf"], "address": r["address"]}, "summary": r["summary"]},
                 r["host"], r["port"], r["summary"])
     raise ExternalError(f"неизвестный транспорт {transport}")
+
+
+def ready_transport(transport: str, text: str) -> str:
+    """A vpn:// key decides itself whether it is an Xray or an AmneziaWG server,
+    whichever of the two «ready server» kinds was picked in the form."""
+    if transport in EXTERNAL_TRANSPORTS:
+        from .xraylink import key_kind
+
+        return key_kind(text or "") or transport
+    return transport
 
 
 def entry_src(e) -> str:

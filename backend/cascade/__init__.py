@@ -1,3 +1,3 @@
 """VPN cascade: entry node control panel (AmneziaWG 3.1 clients, routing to exit nodes)."""
 
-__version__ = "0.8.2"
+__version__ = "0.9.0"

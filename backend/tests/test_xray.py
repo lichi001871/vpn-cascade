@@ -96,3 +96,89 @@ def test_check_proxy_ports_open_on_loopback(app_client):
     """Regression: the input rule guarding TPROXY ports also dropped the panel's own health checks over lo."""
     nft = app_client.get("/api/preview").json()["nft"]
     assert 'iifname != "lo" meta l4proto { tcp, udp } th dport 12000-12999' in nft
+
+
+# ---- AmneziaVPN keys (vpn://) with an Xray server, and raw Xray client configs
+
+def _amnezia_key(container, proto, last_config, compress=True, **extra):
+    from cascade import awg as _awg
+
+    data = {"containers": [{"container": container, proto: {"port": "443", "transport_proto": "tcp",
+                                                            "last_config": last_config}}],
+            "defaultContainer": container, "description": "Xray дома", "hostName": "203.0.113.9", **extra}
+    raw = json.dumps(data, ensure_ascii=False).encode()
+    if compress:
+        raw = _awg._q_compress(raw)
+    return "vpn://" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+# the client config AmneziaVPN keeps for its Xray container (VLESS + Reality, Vision)
+AMNEZIA_XRAY = {
+    "log": {"loglevel": "error"},
+    "inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": True}}],
+    "outbounds": [{"protocol": "vless", "settings": {"vnext": [{"address": "$SERVER_IP_ADDRESS", "port": 443, "users": [
+        {"id": UUID, "flow": "xtls-rprx-vision", "encryption": "none"}]}]},
+        "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
+            "fingerprint": "chrome", "serverName": "www.googletagmanager.com", "publicKey": "PUBKEY123",
+            "shortId": "a1b2", "spiderX": ""}}}],
+}
+
+
+def test_amnezia_xray_key():
+    for k in (_amnezia_key("amnezia-xray", "xray", json.dumps(AMNEZIA_XRAY)),
+              _amnezia_key("amnezia-xray", "xray", json.dumps(AMNEZIA_XRAY), compress=False),
+              _amnezia_key("amnezia-xray", "xray", json.dumps({"config": json.dumps(AMNEZIA_XRAY)}))):
+        ob, name = xraylink.parse(k)
+        assert name == "Xray дома"
+        assert ob["server"] == "203.0.113.9" and ob["server_port"] == 443 and ob["uuid"] == UUID
+        assert ob["flow"] == "xtls-rprx-vision"
+        assert ob["tls"]["reality"] == {"enabled": True, "public_key": "PUBKEY123", "short_id": "a1b2"}
+        assert ob["tls"]["server_name"] == "www.googletagmanager.com"
+        assert xraylink.summary(ob) == "VLESS · Reality · TCP"
+
+
+def test_xray_json_variants():
+    ws = {"outbounds": [{"protocol": "freedom"}, {"protocol": "trojan", "settings": {"servers": [
+        {"address": "t.example", "port": 8443, "password": "pw"}]}, "streamSettings": {
+        "network": "ws", "security": "tls", "tlsSettings": {"serverName": "t.example", "alpn": ["http/1.1"]},
+        "wsSettings": {"path": "/tr", "headers": {"Host": "cdn.t.example"}}}}]}
+    ob, _ = xraylink.parse(json.dumps(ws))
+    assert ob["type"] == "trojan" and ob["transport"] == {"type": "ws", "path": "/tr", "headers": {"Host": "cdn.t.example"}}
+    ss = {"outbounds": [{"protocol": "shadowsocks", "settings": {"servers": [
+        {"address": "1.2.3.4", "port": 8388, "method": "chacha20-ietf-poly1305", "password": "p"}]}}]}
+    assert xraylink.parse(json.dumps(ss))[0]["method"] == "chacha20-ietf-poly1305"
+    flat = {"outbounds": [{"protocol": "vless", "settings": {"address": "f.example", "port": 443, "id": UUID,
+                                                             "encryption": "none"},
+                           "streamSettings": {"network": "grpc", "security": "tls", "grpcSettings": {"serviceName": "g"}}}]}
+    ob, _ = xraylink.parse(json.dumps(flat))
+    assert ob["server"] == "f.example" and ob["transport"] == {"type": "grpc", "service_name": "g"}
+    with pytest.raises(xraylink.LinkError, match="XHTTP"):
+        xraylink.parse(json.dumps({"outbounds": [{**AMNEZIA_XRAY["outbounds"][0],
+                                                   "streamSettings": {"network": "xhttp", "security": "reality",
+                                                                      "realitySettings": {"publicKey": "k"}}}]}))
+
+
+def test_key_picks_transport_itself(app_client):
+    from cascade import awg as _awg
+
+    c = app_client
+    n = c.get("/api/node").json()
+    n["public_host"] = "203.0.113.10"
+    c.put("/api/node", json=n)
+    xkey = _amnezia_key("amnezia-xray", "xray", json.dumps(AMNEZIA_XRAY))
+    # pasted into the AmneziaWG form: still becomes an Xray exit
+    r = c.post("/api/exits", json={"name": "x", "transport": "amneziawg_import", "link": xkey})
+    assert r.status_code == 200, r.text
+    e = r.json()
+    assert e["transport"] == "xray" and e["summary"] == "VLESS · Reality · TCP" and e["host"] == "203.0.113.9"
+    # and an AmneziaWG key pasted into the Xray form becomes an AmneziaWG exit
+    kp, ck = _awg.KeyPair.new(), _awg.KeyPair.new()
+    ss = _awg.ServerSide(private_key=kp.private, public_key=kp.public, address="10.9.9.1", cidr=24, port=40000,
+                         host="198.51.100.30", dns="1.1.1.1", params=_awg.gen_params())
+    peer = _awg.Peer(name="e", ip="10.9.9.5", private_key=ck.private, public_key=ck.public, psk=_awg.gen_psk())
+    r = c.post("/api/exits", json={"name": "a", "transport": "xray", "link": _awg.vpn_link(ss, peer, "a")})
+    assert r.status_code == 200 and r.json()["transport"] == "amneziawg_import"
+    # a full-access key (no client data) is explained
+    r = c.post("/api/exits", json={"name": "f", "transport": "xray",
+                                   "link": _amnezia_key("amnezia-xray", "xray", "")})
+    assert r.status_code == 400 and "полного доступа" in r.json()["detail"]
