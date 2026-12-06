@@ -26,6 +26,9 @@ NODE_DEFAULTS: dict[str, Any] = {
     # Russian sites (.ru/.рф/.su domains and Russian IP ranges) always go straight from the entry,
     # even if a broad list or the default exit would send them abroad
     "ru_direct": True,
+    # TCP through kernel exits (AmneziaWG, ready AmneziaWG server, router) is re-opened by the entry, so sites
+    # see a server's TCP stack (timestamps, options, window) instead of the client device's; TTL is evened out
+    "exit_tcp_proxy": True,
     # Russian addresses that opened only through the «Для российских сайтов» exit: keep them there for good
     # (True) or for 24 hours, then re-check (False)
     "ru_via_forever": False,

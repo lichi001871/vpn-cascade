@@ -229,9 +229,15 @@ def nft_conf(s: Session, comp: Compiled) -> str:
         elif t.name == "blk":
             action = "drop"
         elif exits.is_kernel(t.exit.transport):  # type: ignore[union-attr]
-            # AmneziaWG exit: mark, the routing table for the mark sends it into cxN
+            # AmneziaWG exit: mark, the routing table for the mark sends it into cxN. With exit_tcp_proxy, TCP
+            # goes to sing-box first, which opens its own connection through cxN (see singbox_entry_conf)
             action = f"goto to_{t.name}"
-            chains.append(f"\tchain to_{t.name} {{\n\t\tmeta mark set {exits.mark(t.exit.id)} accept\n\t}}\n")  # type: ignore[union-attr]
+            body = []
+            if node.get("exit_tcp_proxy", True):
+                port = exits.tproxy_port(t.exit.id)  # type: ignore[union-attr]
+                body.append(f"\t\tmeta l4proto tcp tproxy ip to 127.0.0.1:{port} meta mark set {TPROXY_MARK} accept")
+            body.append(f"\t\tmeta mark set {exits.mark(t.exit.id)} accept")  # type: ignore[union-attr]
+            chains.append(f"\tchain to_{t.name} {{\n" + "\n".join(body) + "\n\t}\n")
         else:
             action = f"goto to_{t.name}"
             port =exits.tproxy_port(t.exit.id)  # type: ignore[union-attr]
@@ -263,6 +269,9 @@ def nft_conf(s: Session, comp: Compiled) -> str:
     out.append("\n".join(pre) + "\n")
     out.extend(chains)
     lo, hi = exits.TPROXY_BASE_PORT, exits.TPROXY_BASE_PORT + 999
+    # what still goes through kernel exits as is (UDP): the device's TTL (128 on Windows…) would show; after the
+    # exit's own hop it reads 64, like traffic the exit server sends itself
+    ttl = '\t\tiifname "awg0" oifname "cx*" ip ttl set 65\n' if node.get("exit_tcp_proxy", True) else ""
     watch = ""
     if comp.ru_exit:
         tuple_ = "ip saddr . tcp sport . ip daddr . tcp dport"
@@ -275,7 +284,7 @@ def nft_conf(s: Session, comp: Compiled) -> str:
         # tproxy/check ports: only TPROXY-marked packets or the node itself (health checks over lo)
         f'\t\tiifname != "lo" meta l4proto {{ tcp, udp }} th dport {lo}-{hi} meta mark != {TPROXY_MARK} drop\n\t}}\n\n'
         "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n"
-        f"\t\ttcp flags syn tcp option maxseg size set rt mtu\n{watch}\t}}\n\n"
+        f"\t\ttcp flags syn tcp option maxseg size set rt mtu\n{ttl}{watch}\t}}\n\n"
         "\tchain post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n"
         f'\t\tip saddr {subnet} oifname "{wan}" masquerade\n'
         f'\t\tip saddr {subnet} oifname "cx*" masquerade\n\t}}\n'
@@ -311,9 +320,20 @@ def dnsmasq_conf(s: Session, comp: Compiled) -> str:
 
 def singbox_entry_conf(s: Session, comp: Compiled) -> dict:
     inbounds, outbounds, rules = [], [{"type": "direct", "tag": "direct"}], []
+    tcp_proxy = node_settings(s).get("exit_tcp_proxy", True)
     for t in comp.ordered():
         e = t.exit
-        if e is None or exits.is_kernel(e.transport):
+        if e is None:
+            continue
+        if exits.is_kernel(e.transport):
+            if tcp_proxy:
+                # the client's TCP ends here; sing-box opens a new connection with the exit's fwmark, so the
+                # routing table for that mark sends it into cxN and the exit NATs it like any other packet
+                tag = exits.tag(e.id)
+                inbounds.append({"type": "tproxy", "tag": f"in-{tag}", "listen": "127.0.0.1",
+                                 "listen_port": exits.tproxy_port(e.id)})
+                outbounds.append({"type": "direct", "tag": tag, "routing_mark": int(exits.mark(e.id), 16)})
+                rules.append({"inbound": [f"in-{tag}"], "outbound": tag})
             continue
         tag = exits.tag(e.id)
         inbounds.append({"type": "tproxy", "tag": f"in-{tag}", "listen": "127.0.0.1",
@@ -327,8 +347,8 @@ def singbox_entry_conf(s: Session, comp: Compiled) -> dict:
             outbounds.append(exits.entry_outbound(e.id, e.transport, e.host, e.port, e.params))
     # local mixed proxy per exit for health checks (127.0.0.1 only)
     for o in list(outbounds):
-        if o["tag"] == "direct":
-            continue
+        if o["type"] == "direct":
+            continue  # kernel exits are checked straight from their link address
         eid = int(o["tag"][2:])
         inbounds.append({"type": "mixed", "tag": f"chk-{o['tag']}", "listen": "127.0.0.1",
                          "listen_port": exits.TPROXY_BASE_PORT + 500 + eid})

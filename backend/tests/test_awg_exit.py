@@ -79,18 +79,20 @@ def test_awg_exit_flow(app_client):
     assert "I1" in ec  # the entry initiates, so it sends the I1 packet
     assert "Address" not in ec and "DNS" not in ec  # `awg setconf` format
 
-    # nftables: mark into the exit table, no TPROXY and no QUIC drop for this exit; NAT into cx*
+    # nftables: TCP to the entry's sing-box (exit_tcp_proxy, on by default), the rest marked into the exit
+    # table, no QUIC drop for this exit; NAT into cx*
     nft = pv["nft"]
-    assert f"chain to_ex{eid} {{\n\t\tmeta mark set {exits.mark(eid)} accept" in nft
-    assert f"tproxy ip to 127.0.0.1:{exits.tproxy_port(eid)}" not in nft
+    assert (f"chain to_ex{eid} {{\n\t\tmeta l4proto tcp tproxy ip to 127.0.0.1:{exits.tproxy_port(eid)} "
+            f"meta mark set 0x1 accept\n\t\tmeta mark set {exits.mark(eid)} accept") in nft
     assert "8.8.4.0/24" in nft
     assert 'oifname "cx*" masquerade' in nft
     assert f"#d_ex{eid}" in pv["dnsmasq"]
 
-    # sing-box knows nothing about it
+    # sing-box only re-opens its TCP (exit_tcp_proxy): a direct outbound with the exit's fwmark, no check proxy
     sb = json.loads(pv["singbox"])
-    assert all(o["tag"] != f"ex{eid}" for o in sb["outbounds"])
-    assert all(i["tag"] not in (f"in-ex{eid}", f"chk-ex{eid}") for i in sb["inbounds"])
+    assert next(o for o in sb["outbounds"] if o["tag"] == f"ex{eid}")["type"] == "direct"
+    assert any(i["tag"] == f"in-ex{eid}" for i in sb["inbounds"])
+    assert all(i["tag"] != f"chk-ex{eid}" for i in sb["inbounds"])
 
     # disabled exit: link removed, rule falls back to direct
     assert c.patch(f"/api/exits/{eid}", json={"enabled": False}).status_code == 200

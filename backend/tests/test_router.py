@@ -61,7 +61,7 @@ def test_router_exit(app_client):
     d2 = _conf_dict(c.get(f"/api/exits/{e['id']}/router.conf").text)
     assert "Jc" not in d2 and d2["PrivateKey"] == d["PrivateKey"]
     link = next(x for x in json.loads(c.get("/api/preview").json()["links"]) if x["id"] == e["id"])
-    assert "Jc" not in link["conf"]
+    assert "Jc" not in _conf_dict(link["conf"])
 
 
 def test_plain_wireguard_router_and_ports_unique(app_client):
@@ -70,7 +70,7 @@ def test_plain_wireguard_router_and_ports_unique(app_client):
     a = c.post("/api/exits", json={"name": "a", "transport": "router", "obfuscation": False}).json()
     b = c.post("/api/exits", json={"name": "b", "transport": "router"}).json()
     assert a["obfuscation"] is False and a["port"] != b["port"]
-    assert "Jc" not in c.get(f"/api/exits/{a['id']}/router.conf").text
+    assert "Jc" not in _conf_dict(c.get(f"/api/exits/{a['id']}/router.conf").text)
     assert c.get("/api/exits/999/router.conf").status_code == 404
 
 

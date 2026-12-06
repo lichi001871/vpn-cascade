@@ -49,7 +49,7 @@ def test_default_exit_and_always_nets(app_client):
     assert i_always < i_direct  # pinned subnets win over rules
     assert pre[-1] == f"goto to_ex{a}"  # the rest goes to the default exit
     assert "elements = { 91.108.4.0/22, 149.154.160.1 }" in pv["nft"] or "149.154.160.1" in pv["nft"]
-    assert f"chain to_ex{a} {{\n\t\tmeta mark set {exits.mark(a)} accept" in pv["nft"]
+    assert f"\t\tmeta mark set {exits.mark(a)} accept\n\t}}" in pv["nft"].split(f"chain to_ex{a} {{")[1]
     # sing-box gets a TPROXY inbound for the VLESS exit even though no rule points at it
     sb = json.loads(pv["singbox"])
     assert any(i["tag"] == f"in-ex{v}" for i in sb["inbounds"])

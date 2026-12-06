@@ -113,6 +113,7 @@ class NodeIn(BaseModel):
     mtu: str = awg.DEFAULT_MTU
     block_quic_via_exits: bool = True
     ru_direct: bool = True
+    exit_tcp_proxy: bool = True
     install_url: str = ""
 
 
