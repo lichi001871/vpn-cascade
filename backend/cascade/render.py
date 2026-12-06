@@ -257,7 +257,7 @@ def dnsmasq_conf(s: Session, comp: Compiled) -> str:
             else:
                 lines.append(f"nftset=/{chunk}/4#inet#{TABLE}#d_{t.name}")
     if comp.ru_nets is not None:
-        # dnsmasq picks the longest match, so a .ru domain named in a rule still goes to that rule's set
+        # dnsmasq adds a .ru domain named in a rule to both sets; d_<rule> is checked first in nft, so the rule wins
         lines.append(f"nftset=/{'/'.join(RU_TLDS)}/4#inet#{TABLE}#d_ru")
     return "\n".join(lines) + "\n"
 
