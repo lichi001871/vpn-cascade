@@ -15,6 +15,7 @@ cp -a "$ROOT/frontend/dist" "$TMP/cascade/frontend/"
 find "$TMP/cascade" -type d \( -name __pycache__ -o -name .pytest_cache \) -prune -exec rm -rf {} +
 mkdir -p "$OUT"
 tar -czf "$OUT/cascade-$VER.tar.gz" -C "$TMP" cascade
+cp "$OUT/cascade-$VER.tar.gz" "$OUT/cascade.tar.gz"
 cp "$ROOT/deploy/install.sh" "$OUT/install.sh"
 rm -rf "$TMP"
 echo "$OUT/cascade-$VER.tar.gz"

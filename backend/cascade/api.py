@@ -275,7 +275,7 @@ def join_command(s: Session, e: ExitNode) -> str:
     scheme = "https" if (settings.data_dir / "tls" / "cert.pem").exists() else "http"
     url = f"{scheme}://{node['public_host']}:{settings.port}{settings.base_path}"
     tok = base64.urlsafe_b64encode(json.dumps({"u": url, "t": e.join_token, "p": _tls_pin()}).encode()).decode()
-    install = node.get("install_url") or "https://YOUR-REPO/install.sh"
+    install = node.get("install_url") or "https://github.com/lichi001871/vpn-cascade/releases/latest/download/install.sh"
     return f"curl -fsSL {install} | sudo bash -s -- exit --join {tok}"
 
 

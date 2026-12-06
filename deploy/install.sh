@@ -11,7 +11,7 @@
 set -euo pipefail
 
 ROLE="${1:-}"; shift || true
-PUBLIC_HOST=""; AWG_PORT=51820; PANEL_PORT=8443; BASE_PATH=""; RELEASE_URL="${CASCADE_RELEASE_URL:-}"
+PUBLIC_HOST=""; AWG_PORT=51820; PANEL_PORT=8443; BASE_PATH=""; RELEASE_URL="${CASCADE_RELEASE_URL:-https://github.com/lichi001871/vpn-cascade/releases/latest/download/cascade.tar.gz}"
 FROM_DIR=""; JOIN=""; JSON=0; PW_STDIN=0
 usage() {
   cat >&2 <<'EOF'

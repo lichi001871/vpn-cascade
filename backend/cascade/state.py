@@ -20,7 +20,7 @@ NODE_DEFAULTS: dict[str, Any] = {
     # block QUIC (UDP/443) for destinations routed to exits, so browsers fall back to TCP
     "block_quic_via_exits": True,
     # where exit nodes download install.sh from
-    "install_url": "",
+    "install_url": "https://github.com/lichi001871/vpn-cascade/releases/latest/download/install.sh",
 }
 
 

@@ -20,19 +20,21 @@
 ### Входной узел (Ubuntu 24.04 или Debian 12, KVM)
 
 ```bash
-curl -fsSL <URL>/install.sh | sudo bash -s -- entry --release-url <URL>/cascade-0.1.0.tar.gz
+curl -fsSL https://github.com/lichi001871/vpn-cascade/releases/latest/download/install.sh | sudo bash -s -- entry
 ```
 
 В конце скрипт выведет адрес панели (`https://IP:8443/p-xxxx/`), логин и пароль. С ключом `--json` то же самое будет одной строкой JSON. Пароль можно передать через `--admin-password-stdin`.
 
-Скрипт идемпотентный: повторный запуск обновляет узел и не трогает данные.
+Пакет приложения по умолчанию скачивается из последнего релиза на GitHub. Другой источник можно указать через `--release-url URL` или `--from-dir DIR`.
+
+Скрипт идемпотентный: повторный запуск обновляет узел до последнего релиза и не трогает данные.
 
 ### Выходной узел
 
 В панели: «Выходные узлы» → «Добавить выход». Панель покажет одноразовую команду, её нужно выполнить на новом VPS:
 
 ```bash
-curl -fsSL <URL>/install.sh | sudo bash -s -- exit --join <токен>
+curl -fsSL https://github.com/lichi001871/vpn-cascade/releases/latest/download/install.sh | sudo bash -s -- exit --join <токен>
 ```
 
 Выход сам регистрируется на входе: TLS панели проверяется по отпечатку ключа из токена. Затем выход раз в минуту отправляет сигнал «жив».
@@ -40,10 +42,10 @@ curl -fsSL <URL>/install.sh | sudo bash -s -- exit --join <токен>
 ### Сборка пакета
 
 ```bash
-deploy/build-release.sh        # → dist/cascade-<версия>.tar.gz и dist/install.sh
+deploy/build-release.sh        # → dist/cascade-<версия>.tar.gz, dist/cascade.tar.gz и dist/install.sh
 ```
 
-Оба файла выкладываются на любой HTTP-хостинг (GitLab/GitHub releases, S3, свой сервер). Адрес `install.sh` указывается в панели в разделе «Настройки», и из него собирается команда установки выхода.
+Файлы прикрепляются к новому релизу на GitHub. Ссылки `releases/latest/download/…` всегда ведут на последний релиз. Для своего хостинга адрес `install.sh` меняется в панели в разделе «Настройки», и из него собирается команда установки выхода.
 
 ## Клиенты
 
