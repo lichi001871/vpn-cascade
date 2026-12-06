@@ -22,7 +22,8 @@ def init_engine(url: str | None = None):
     if url is None:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         url = settings.db_url
-    _engine = create_engine(url, connect_args={"check_same_thread": False})
+    # timeout: wait up to 30 s for a writer (background checks) instead of failing with «database is locked»
+    _engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30})
 
     @event.listens_for(_engine, "connect")
     def _pragma(dbapi_conn, _):  # noqa: ANN001

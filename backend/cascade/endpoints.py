@@ -60,7 +60,7 @@ async def refresh(s) -> list[str]:
         return []
     changed = []
     for e in s.scalars(select(ExitNode).where(ExitNode.enabled.is_(True))).all():
-        if not (exits.is_kernel(e.transport) and e.host and is_name(e.host)):
+        if not (exits.is_kernel(e.transport) and not exits.is_router(e.transport) and e.host and is_name(e.host)):
             continue
         try:
             ips = await resolve(e.host)

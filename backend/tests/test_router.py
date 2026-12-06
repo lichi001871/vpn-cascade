@@ -1,0 +1,74 @@
+"""Router exit: the router (Keenetic / Netcraze…) dials in to the entry with a config the panel generates."""
+import json
+
+from cascade import exits
+
+
+def _node(c):
+    n = c.get("/api/node").json()
+    n["public_host"] = "203.0.113.10"
+    c.put("/api/node", json=n)
+
+
+def _conf_dict(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out.setdefault(k.strip(), v.strip())
+    return out
+
+
+def test_router_exit(app_client):
+    c = app_client
+    _node(c)
+    r = c.post("/api/exits", json={"name": "Дом Netcraze", "transport": "router"})
+    assert r.status_code == 200, r.text
+    e = r.json()
+    assert e["router"] and e["obfuscation"] and e["join_command"] is None and e["host"] == exits.ROUTER_HOST
+    assert 20000 <= e["port"] <= 60000 and e["port"] != 51820
+
+    # the file for the router: client of the entry, only the entry's link address allowed
+    r = c.get(f"/api/exits/{e['id']}/router.conf")
+    assert r.status_code == 200 and "attachment" in r.headers["content-disposition"]
+    conf = r.text
+    d = _conf_dict(conf)
+    net, router_ip, entry_ip = exits.link_addrs(e["id"])
+    assert d["Address"] == f"{router_ip}/30" and d["AllowedIPs"] == f"{entry_ip}/32"
+    assert d["Endpoint"] == f"203.0.113.10:{e['port']}" and d["PersistentKeepalive"] == "25"
+    for k in ("Jc", "Jmin", "Jmax", "S1", "S2", "H1", "H2", "H3", "H4"):
+        assert k in d, k
+    for k in ("S3", "S4", "I1", "HeaderProtectionKey"):  # not supported by router firmwares
+        assert k not in d, k
+    assert len({d["H1"], d["H2"], d["H3"], d["H4"]}) == 4
+
+    # entry side: listens on the port, the router's key as the peer, same obfuscation
+    link = next(x for x in json.loads(c.get("/api/preview").json()["links"]) if x["id"] == e["id"])
+    ld = _conf_dict(link["conf"])
+    assert ld["ListenPort"] == str(e["port"]) and link["listen_port"] == e["port"]
+    assert "Endpoint" not in ld and ld["S1"] == d["S1"] and ld["H3"] == d["H3"]
+    assert link["address"] == f"{entry_ip}/30" and link["src"] == entry_ip
+
+    # works with rules like any AmneziaWG exit; nothing to install
+    c.post("/api/rules", json={"name": "r", "kind": "cidr", "value": "10.200.0.0/16", "target": f"exit:{e['id']}"})
+    assert f"meta mark set {exits.mark(e['id'])}" in c.get("/api/preview").json()["nft"]
+    assert c.post(f"/api/exits/{e['id']}/rejoin").status_code == 400
+    assert c.post(f"/api/exits/{e['id']}/install", json={"host": "1.2.3.4", "password": "x"}).status_code == 400
+
+    # obfuscation off -> plain WireGuard on both ends
+    r = c.patch(f"/api/exits/{e['id']}", json={"obfuscation": False})
+    assert r.json()["exit"]["obfuscation"] is False
+    d2 = _conf_dict(c.get(f"/api/exits/{e['id']}/router.conf").text)
+    assert "Jc" not in d2 and d2["PrivateKey"] == d["PrivateKey"]
+    link = next(x for x in json.loads(c.get("/api/preview").json()["links"]) if x["id"] == e["id"])
+    assert "Jc" not in link["conf"]
+
+
+def test_plain_wireguard_router_and_ports_unique(app_client):
+    c = app_client
+    _node(c)
+    a = c.post("/api/exits", json={"name": "a", "transport": "router", "obfuscation": False}).json()
+    b = c.post("/api/exits", json={"name": "b", "transport": "router"}).json()
+    assert a["obfuscation"] is False and a["port"] != b["port"]
+    assert "Jc" not in c.get(f"/api/exits/{a['id']}/router.conf").text
+    assert c.get("/api/exits/999/router.conf").status_code == 404

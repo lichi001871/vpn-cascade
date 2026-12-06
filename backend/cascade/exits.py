@@ -21,6 +21,7 @@ TRANSPORTS = {
     "amneziawg": "AmneziaWG 3.1 (UDP, через ядро — самый быстрый)",
     "xray": "Готовый сервер Xray по ключу vpn:// из AmneziaVPN или ссылке (vless://, vmess://, trojan://, ss://, hysteria2://)",
     "amneziawg_import": "Готовый сервер AmneziaWG / WireGuard по ключу vpn:// или конфигу",
+    "router": "Роутер с WireGuard (Keenetic, Netcraze и др.): роутер сам подключается ко входу",
 }
 # exits that are not installed by us: a ready server connected by its client link / config
 EXTERNAL_TRANSPORTS = {"xray", "amneziawg_import"}
@@ -29,7 +30,10 @@ TPROXY_BASE_PORT = 12000
 
 # AmneziaWG exits do not go through sing-box: each one is a kernel interface cx<N> on the entry node.
 # Traffic for the exit is marked in nftables and routed by its own table; a /30 per exit links both ends.
-KERNEL_TRANSPORTS = {"amneziawg", "amneziawg_import"}
+KERNEL_TRANSPORTS = {"amneziawg", "amneziawg_import", "router"}
+# a router dials in itself: the entry listens, the router's address is not needed (CGNAT, dynamic IP are fine)
+ROUTER = "router"
+ROUTER_HOST = "роутер"  # stored in ExitNode.host: the exit is "connected" as soon as it is created
 LINK_NET = ipaddress.ip_network("10.67.0.0/16")
 LINK_MTU = 1340  # inner 1280 from clients + AWG overhead and padding stays under 1500 outside
 MARK_BASE = 0x1000
@@ -44,6 +48,15 @@ def is_kernel(transport: str) -> bool:
 
 def is_external(transport: str) -> bool:
     return transport in EXTERNAL_TRANSPORTS
+
+
+def is_router(transport: str) -> bool:
+    return transport == ROUTER
+
+
+def installable(transport: str) -> bool:
+    """Exits that our install.sh sets up (SSH install, join command)."""
+    return not (is_external(transport) or is_router(transport))
 
 
 class ExternalError(ValueError):
@@ -90,7 +103,7 @@ def entry_src(e) -> str:
 
 
 def default_port(transport: str) -> int:
-    if transport == "amneziawg":
+    if transport in ("amneziawg", ROUTER):
         return secrets.SystemRandom().randint(20000, 60000)
     return DEFAULT_PORTS.get(transport, 443)
 
@@ -155,6 +168,10 @@ def gen_params(transport: str, sni: str = "") -> dict:
         e, x = awg.KeyPair.new(), awg.KeyPair.new()
         p.update(entry_private=e.private, entry_public=e.public, exit_private=x.private, exit_public=x.public,
                  psk=awg.gen_psk(), awg=awg.gen_params())
+    elif transport == ROUTER:
+        e, x = awg.KeyPair.new(), awg.KeyPair.new()
+        p.update(entry_private=e.private, entry_public=e.public, router_private=x.private, router_public=x.public,
+                 psk=awg.gen_psk(), awg=router_awg_params())
     elif transport in EXTERNAL_TRANSPORTS:
         pass  # filled from the link / config: see external_params()
     elif transport == "hysteria2":
@@ -236,6 +253,22 @@ def exit_singbox_config(transport: str, port: int, p: dict) -> dict:
 
 def awg_entry_link(exit_id: int, host: str, port: int, p: dict) -> dict:
     """Entry side of an AmneziaWG exit: interface settings + `awg setconf` text (the entry initiates)."""
+    if p.get("router_public"):  # a router dials in: the entry listens on its own port, no endpoint
+        net, _, entry_ip = link_addrs(exit_id)
+        conf = "\n".join([
+            "[Interface]",
+            f"PrivateKey = {p['entry_private']}",
+            f"ListenPort = {port}",
+            *awg._param_lines(p.get("awg") or {}, ROUTER_AWG_KEYS),
+            "",
+            "[Peer]",
+            f"PublicKey = {p['router_public']}",
+            f"PresharedKey = {p['psk']}",
+            "AllowedIPs = 0.0.0.0/0",
+        ]) + "\n"
+        return {"id": exit_id, "iface": iface(exit_id), "address": f"{entry_ip}/{net.prefixlen}", "src": entry_ip,
+                "mtu": LINK_MTU, "table": table(exit_id), "mark": mark(exit_id), "listen_port": port,
+                "pref_mark": RULE_PREF_MARK + exit_id, "pref_src": RULE_PREF_SRC + exit_id, "conf": conf}
     if p.get("import"):  # ready server: the entry is its client with the address the server gave
         a = p["import"]["address"]
         return {"id": exit_id, "iface": iface(exit_id), "address": f"{a}/32", "src": a,
@@ -279,4 +312,45 @@ def awg_exit_conf(exit_id: int, port: int, p: dict) -> str:
         f"PublicKey = {p['entry_public']}",
         f"PresharedKey = {p['psk']}",
         f"AllowedIPs = {entry_ip}/32",
+    ]) + "\n"
+
+
+# ------------------------------------------------------------------ router exits
+
+# AmneziaWG 1.0 parameters: what router firmwares support (KeeneticOS 4.2+ «ASC»), no I1-I5/S3/S4
+ROUTER_AWG_KEYS = ["Jc", "Jmin", "Jmax", "S1", "S2", "H1", "H2", "H3", "H4"]
+
+
+def router_awg_params() -> dict[str, str]:
+    r = secrets.SystemRandom()
+    s1 = r.randint(15, 150)
+    while True:
+        s2 = r.randint(15, 150)
+        if s1 + 56 != s2:
+            break
+    hs: set[int] = set()
+    while len(hs) < 4:
+        hs.add(r.randint(5, 2**31 - 1))
+    h = sorted(hs)
+    r.shuffle(h)
+    return {"Jc": str(r.randint(3, 6)), "Jmin": "10", "Jmax": "50", "S1": str(s1), "S2": str(s2),
+            "H1": str(h[0]), "H2": str(h[1]), "H3": str(h[2]), "H4": str(h[3])}
+
+
+def router_conf(exit_id: int, entry_host: str, port: int, p: dict) -> str:
+    """WireGuard client config for the router («Загрузить из файла» in Keenetic / Netcraze)."""
+    net, router_ip, entry_ip = link_addrs(exit_id)
+    return "\n".join([
+        "[Interface]",
+        f"PrivateKey = {p['router_private']}",
+        f"Address = {router_ip}/{net.prefixlen}",
+        f"MTU = {LINK_MTU}",
+        *awg._param_lines(p.get("awg") or {}, ROUTER_AWG_KEYS),
+        "",
+        "[Peer]",
+        f"PublicKey = {p['entry_public']}",
+        f"PresharedKey = {p['psk']}",
+        f"AllowedIPs = {entry_ip}/32",
+        f"Endpoint = {entry_host}:{port}",
+        "PersistentKeepalive = 25",  # a plain number: router firmwares do not take AmneziaWG 3.1 ranges
     ]) + "\n"

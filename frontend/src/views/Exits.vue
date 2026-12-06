@@ -11,7 +11,8 @@
           <div v-if="e.ru_fallback" class="small"><span class="badge ok">для российских сайтов</span></div>
           <div v-if="e.always_nets" class="muted small" :title="e.always_nets">всегда через него: {{ e.always_nets.trim().split(/\s+/).length }} подсет.</div>
         </td>
-        <td><code v-if="e.host">{{ e.host }}:{{ e.port }}</code><span v-else class="muted">не подключён</span></td>
+        <td><span v-if="e.router" class="small">роутер подключается<br />к входу, UDP {{ e.port }}</span>
+          <code v-else-if="e.host">{{ e.host }}:{{ e.port }}</code><span v-else class="muted">не подключён</span></td>
         <td>{{ NAMES[e.transport] || e.transport }}<div class="muted small">{{ e.summary || e.sni }}</div></td>
         <td>
           <span v-if="e.installing" class="badge warn">устанавливается</span>
@@ -24,6 +25,7 @@
         <td class="muted small">{{ fmtDate(e.last_seen) }}</td>
         <td class="row" style="justify-content: flex-end">
           <button v-if="e.installing" @click="showJob(e)">Ход установки</button>
+          <button v-else-if="e.router" @click="routerFor = e">Настройка роутера</button>
           <button v-else-if="!e.external" @click="openSsh(e)" :title="e.host ? 'Переустановить на этом или другом сервере' : 'Подключиться к серверу по SSH и установить'">
             {{ e.host ? 'Переустановить' : 'Установить по SSH' }}
           </button>
@@ -64,7 +66,18 @@
           <option v-for="(v, k) in transports" :key="k" :value="k">{{ v }}</option>
         </select>
       </label>
-      <template v-if="form.transport === 'amneziawg_import'">
+      <template v-if="form.transport === 'router'">
+        <p class="muted small">Роутер с WireGuard (Keenetic, Netcraze и другие) становится выходом: он сам подключается к входному узлу,
+          поэтому белый адрес, проброс портов и KeenDNS не нужны. Трафик выходит в интернет с адреса роутера — домашнего или офисного провайдера,
+          это подходит для российских сайтов, которые не пускают адреса дата-центров. После создания панель выдаст файл для загрузки в роутер и инструкцию.</p>
+        <label class="check"><input type="checkbox" v-model="form.obfuscation" /> Маскировка AmneziaWG (KeeneticOS / NetcrazeOS 4.2 и новее)</label>
+        <p class="muted small">Если прошивка старая или роутер не поддерживает AmneziaWG, снимите галочку: будет обычный WireGuard.</p>
+        <div class="row">
+          <button class="primary" :disabled="busy" @click="create">Создать</button>
+          <button @click="form = null">Отмена</button>
+        </div>
+      </template>
+      <template v-else-if="form.transport === 'amneziawg_import'">
         <p class="muted small">Сервер, на котором уже работает AmneziaWG или WireGuard (поставленный приложением AmneziaVPN, wg-easy, вручную…), подключается как выход: входной узел становится его клиентом. На сервер ничего не устанавливается.
           Выдайте на сервере отдельный ключ для входного узла (в AmneziaVPN: «Поделиться» → ключ vpn:// или файл конфигурации) и не используйте его на других устройствах.
           Если в ключе vpn:// окажется Xray, панель сама подключит его как сервер Xray.</p>
@@ -120,11 +133,38 @@
     </div>
   </div>
 
+  <!-- router setup -->
+  <div v-if="routerFor" class="modal-bg" @click.self="routerFor = null">
+    <div class="modal">
+      <h2>Настройка роутера для выхода «{{ routerFor.name }}»</h2>
+      <ol class="small" style="padding-left: 18px; line-height: 1.6">
+        <li><a class="primary" :href="`api/exits/${routerFor.id}/router.conf`" download><b>Скачайте файл настройки</b></a>.
+          В нём ключи этого выхода: не передавайте его посторонним.</li>
+        <li>В веб-интерфейсе роутера: <b>Интернет → Другие подключения → WireGuard → Загрузить из файла</b> и выберите скачанный файл.</li>
+        <li>У нового подключения <b>не включайте</b> «Использовать для выхода в интернет»: через него ходит только трафик входного узла, а не сам роутер.</li>
+        <li>Откройте командную строку роутера (<code>http://адрес-роутера/a</code> или по SSH/Telnet) и выполните по очереди, подставив имя интерфейса
+          (его видно командой <code>show interface</code>, обычно <code>Wireguard0</code>, <code>Wireguard1</code>…):
+          <pre style="margin: 6px 0; padding: 8px; background: var(--bg2, #f4f4f4); overflow: auto">interface Wireguard0 security-level protected
+ip nat Wireguard0
+system configuration save</pre>
+          Первая строка пускает входной узел только в интернет, без доступа к домашней сети; вторая — выпускает его трафик с адреса роутера.</li>
+        <li>Включите подключение. Через минуту выход здесь станет «работает» (или нажмите «Проверить»).</li>
+      </ol>
+      <p class="muted small">Роутер подключается к {{ routerHost }} на UDP-порт {{ routerFor.port }}. Если выход не становится «работает»:
+        проверьте, что подключение на роутере включено и есть рукопожатие; при старой прошивке снимите в настройках выхода маскировку AmneziaWG и загрузите файл заново.</p>
+      <div class="row"><button @click="routerFor = null">Закрыть</button></div>
+    </div>
+  </div>
+
   <!-- exit settings -->
   <div v-if="settingsFor" class="modal-bg" @click.self="settingsFor = null">
     <div class="modal">
       <h2>Выход «{{ settingsFor.name }}»</h2>
       <label class="f"><span>Имя</span><input v-model="settingsForm.name" /></label>
+      <template v-if="settingsFor.router">
+        <label class="check"><input type="checkbox" v-model="settingsForm.obfuscation" /> Маскировка AmneziaWG (KeeneticOS / NetcrazeOS 4.2 и новее)</label>
+        <p class="muted small">После изменения скачайте файл настройки заново и загрузите в роутер вместо старого.</p>
+      </template>
       <label v-if="settingsFor.external" class="f"><span>{{ settingsFor.transport === 'xray' ? 'Ключ vpn://, ссылка или JSON-конфигурация сервера Xray' : 'Ключ vpn:// или конфигурация клиента' }}</span>
         <textarea v-model="settingsForm.link" :rows="settingsFor.transport === 'xray' ? 3 : 8" style="width: 100%; font-family: monospace; font-size: 12px"></textarea></label>
 
@@ -186,7 +226,7 @@
 import { defineComponent, h, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { api, fmtDate, notify } from '../api'
 
-const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1', xray: 'Готовый Xray', amneziawg_import: 'Готовый AmneziaWG' }
+const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1', xray: 'Готовый Xray', amneziawg_import: 'Готовый AmneziaWG', router: 'Роутер' }
 
 // SSH connection fields, shared by "new exit" and "install existing"
 const SshFields = defineComponent({
@@ -225,6 +265,8 @@ const transports = ref({})
 const form = ref(null)
 const sshFor = ref(null)
 const joinFor = ref(null)
+const routerFor = ref(null)
+const routerHost = ref('')
 const job = ref(null)
 const settingsFor = ref(null)
 const settingsForm = ref({})
@@ -255,11 +297,12 @@ function sshValid() {
 
 async function load() {
   exits.value = await api('exits')
+  if (!routerHost.value && exits.value.some((e) => e.router)) routerHost.value = (await api('node')).public_host
   ruVia.value = exits.value.some((e) => e.ru_fallback) ? await api('ru-via') : []
 }
 function openNew() {
   ssh.value = blankSsh()
-  form.value = { name: '', transport: 'amneziawg', port: null, sni: '', mode: 'ssh', link: '' }
+  form.value = { name: '', transport: 'amneziawg', port: null, sni: '', mode: 'ssh', link: '', obfuscation: true }
 }
 function openSsh(e) {
   const keep = ssh.value
@@ -274,6 +317,13 @@ async function create() {
   busy.value = true
   try {
     const { mode, ...body } = form.value
+    if (body.transport === 'router') {
+      const e = await api('exits', { method: 'POST', body: { name: body.name, transport: 'router', obfuscation: body.obfuscation } })
+      form.value = null
+      await load()
+      routerFor.value = e
+      return
+    }
     if (xray) {
       const e = await api('exits', { method: 'POST', body: { name: body.name, transport: body.transport, link: body.link } })
       form.value = null
@@ -351,7 +401,8 @@ async function clearRuVia(ip) {
 }
 function openSettings(e) {
   settingsForm.value = { name: e.name, default_route: e.default_route, default_fallback: e.default_fallback,
-    always_nets: e.always_nets, ru_fallback: e.ru_fallback, ...(e.external ? { link: e.link } : {}) }
+    always_nets: e.always_nets, ru_fallback: e.ru_fallback, ...(e.external ? { link: e.link } : {}),
+    ...(e.router ? { obfuscation: e.obfuscation } : {}) }
   settingsFor.value = e
 }
 async function saveSettings() {

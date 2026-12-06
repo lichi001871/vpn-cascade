@@ -94,6 +94,23 @@ def cmd_exit_add(args) -> int:
     from .models import ExitNode
 
     init_engine()
+    if exits.is_router(args.transport):
+        # router dials in: prints the WireGuard config to load into the router
+        from .api import _free_router_port, now
+        from .apply import apply
+        from .state import node_settings
+
+        with session_scope() as s:
+            host = node_settings(s)["public_host"]
+            e = ExitNode(name=args.name, transport="router", host=exits.ROUTER_HOST, port=_free_router_port(s),
+                         params=exits.gen_params("router"), joined_at=now(), status="pending")
+            s.add(e)
+            s.flush()
+            res = apply(s, f"выход {e.name}")
+            conf = exits.router_conf(e.id, host, e.port, e.params)
+            data = {"ok": res.ok, "errors": res.errors, "id": e.id, "listen_port": e.port, "router_conf": conf}
+        _out(args, data, conf)
+        return 0 if data["ok"] else 1
     if exits.is_external(args.transport):
         # ready server: Xray link or AmneziaWG/WireGuard key/config is read from stdin (it carries secrets)
         import sys

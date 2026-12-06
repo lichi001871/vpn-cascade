@@ -124,14 +124,15 @@ async def tick(s, checked: dict[str, float], cands: list[tuple[str, int]]) -> li
             continue  # opens from the entry: the client side lost packets, nothing to do
         if not await via_exit_ok(e, ip, port):
             log(s, "ru", f"Российский адрес {ip}:{port} не открывается ни с входного узла, ни через выход {e.name}")
+            s.commit()  # don't hold the write lock while the next address is probed
             continue
         via[ip] = {"port": port, "exit": e.id, "since": now, "until": now + VIA_TTL}
         added.append(ip)
         if not settings.dry_run:
             await _nft("add", "element", "inet", "cascade", "v_ru", "{", f"{ip} timeout {VIA_TTL}s", "}")
         log(s, "ru", f"Российский адрес {ip}:{port} не открывается с входного узла — на 24 ч идёт через выход {e.name}")
-    if added:
         kv_set(s, KV, {k: v for k, v in via.items() if v.get("until", 0) > now})
+        s.commit()
     return added
 
 

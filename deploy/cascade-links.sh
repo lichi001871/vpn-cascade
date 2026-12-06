@@ -36,6 +36,10 @@ for i in $(seq 0 $((n - 1))); do
   ifc=$(g iface)
   ip link show dev "$ifc" >/dev/null 2>&1 || ip link add dev "$ifc" type amneziawg
   awg setconf "$ifc" <(g conf)
+  lp=$(jq -r '.listen_port // empty' <<<"$l")  # a router dials in: let its UDP port through ufw if ufw is on
+  if [ -n "$lp" ] && command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow "$lp/udp" comment "cascade router exit" >/dev/null
+  fi
   # the address may change (a ready server's key replaced): drop any other address first
   addr=$(g address)
   for old in $(ip -4 -o address show dev "$ifc" | awk '{print $4}'); do

@@ -146,16 +146,22 @@ async def loop() -> None:
     tick = 0
     while True:
         try:
+            # commit after every step: a write must not stay open while the next check waits on the
+            # network, or the panel's own requests get «database is locked»
             with session_scope() as s:
                 if tick % 10 == 0 and await lists.refresh_due(s):
                     s.flush()
                     apply(s, "обновление списков")
+                s.commit()
                 for m in s.scalars(select(Monitor).where(Monitor.enabled.is_(True))).all():
                     await run_one(s, m)
+                    s.commit()
                 if tick % endpoints.CHECK_EVERY_TICKS == 0:
                     await endpoints.refresh(s)  # exits given by a name whose address changed
+                    s.commit()
                 for e in s.scalars(select(ExitNode).where(ExitNode.enabled.is_(True))).all():
                     await check_exit(s, e)
+                    s.commit()
         except Exception:  # noqa: BLE001
             _log.exception("monitor loop")
         tick += 1
