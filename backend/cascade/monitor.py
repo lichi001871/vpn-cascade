@@ -125,9 +125,10 @@ async def check_exit(s: Session, e: ExitNode) -> dict:
         log(s, "exit", f"Выход {e.name}: {old} → {new} ({detail})")
     e.status = new
     node = node_settings(s)
-    if (old == "down") != (new == "down") and node.get("default_exit") == e.id \
-            and node.get("default_exit_fallback", True):
-        # the default exit went down or came back: the rest of the traffic goes direct or back to it
+    is_default = node.get("default_exit") == e.id and node.get("default_exit_fallback", True)
+    is_ru = bool((e.params or {}).get("ru_fallback")) and node.get("ru_direct", True)
+    if (old == "down") != (new == "down") and (is_default or is_ru):
+        # the default exit or the exit for Russian sites went down or came back: re-route around it
         from .apply import apply
 
         s.flush()

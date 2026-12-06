@@ -12,6 +12,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import time
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
@@ -29,6 +30,7 @@ LOCAL_NETS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.25
 # and the Russian IP ranges downloaded by lists.refresh_ru, stored in KV under RU_KV
 RU_TLDS = ["ru", "su", "xn--p1ai", "xn--80adxhks", "xn--d1acj3b", "xn--p1acf", "moscow", "tatar"]
 RU_KV = "ru_nets"
+RU_VIA_KV = "ru_via"  # see rufallback.py
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9-]{1,63}$")
 
 
@@ -81,6 +83,10 @@ class Compiled:
     default: str | None = None
     # Russian IP ranges that go direct (None = option off)
     ru_nets: list[str] | None = None
+    # exit marked «Для российских сайтов» and the Russian addresses found unreachable from the entry
+    # [(ip, seconds left)] that go through it
+    ru_exit: str | None = None
+    ru_via: list[tuple[str, int]] = field(default_factory=list)
 
     def ordered(self) -> list[Target]:
         return sorted(self.targets.values(), key=lambda t: (t.priority, t.name))
@@ -149,9 +155,27 @@ def compile_rules(s: Session) -> Compiled:
         else:
             default = ensure(e)
     ru = None
+    ru_exit = None
+    ru_via: list[tuple[str, int]] = []
     if node.get("ru_direct", True):
         ru = list((kv_get(s, RU_KV) or {}).get("nets") or [])
-    return Compiled(targets, warnings, always, default, ru)
+        e = pick_ru_exit(s)
+        if e is not None:
+            ru_exit = ensure(e)
+            now = time.time()
+            ru_via = [(ip, int(v["until"] - now)) for ip, v in sorted((kv_get(s, RU_VIA_KV) or {}).items())
+                      if v.get("until", 0) - now > 60]
+        elif any((x.params or {}).get("ru_fallback") for x in exits_by_id.values()):
+            warnings.append("Выход «Для российских сайтов» выключен или недоступен: недоступные российские сайты пока не открываются")
+    return Compiled(targets, warnings, always, default, ru, ru_exit, ru_via)
+
+
+def pick_ru_exit(s: Session) -> ExitNode | None:
+    """The first working exit marked «Для российских сайтов»."""
+    for e in s.scalars(select(ExitNode).order_by(ExitNode.id)).all():
+        if (e.params or {}).get("ru_fallback") and e.enabled and e.host and e.status != "down":
+            return e
+    return None
 
 
 # ------------------------------------------------------------------ nftables
@@ -179,6 +203,16 @@ def nft_conf(s: Session, comp: Compiled) -> str:
     if comp.ru_nets is not None:
         out.append(_set("d_ru", [], False))
         out.append(_set("n_ru", sorted(set(comp.ru_nets), key=lambda n: ipaddress.ip_network(n)), True))
+    if comp.ru_exit:
+        elems = ""
+        if comp.ru_via:
+            elems = "\n\t\telements = { " + ", ".join(f"{ip} timeout {sec}s" for ip, sec in comp.ru_via) + " }"
+        out.append(f"\tset v_ru {{\n\t\ttype ipv4_addr\n\t\tflags timeout{elems}\n\t}}\n")
+        # see rufallback.py: a repeated SYN to a Russian address means nothing answered
+        out.append("\tset syn_seen {\n\t\ttype ipv4_addr . inet_service . ipv4_addr . inet_service\n"
+                   "\t\tflags dynamic,timeout\n\t\ttimeout 15s\n\t\tsize 65535\n\t}\n")
+        out.append("\tset ru_cand {\n\t\ttype ipv4_addr . inet_service\n"
+                   "\t\tflags dynamic,timeout\n\t\ttimeout 2m\n\t\tsize 4096\n\t}\n")
 
     pre = ['\tchain pre {', '\t\ttype filter hook prerouting priority mangle; policy accept;',
            '\t\tiifname != "awg0" return',
@@ -218,6 +252,8 @@ def nft_conf(s: Session, comp: Compiled) -> str:
         # then Russian domains and addresses go direct, so broad subnet lists can't take them abroad
         pre += dom_lines
         pre += [x for x in net_lines if "@n_blk " in x]
+        if comp.ru_exit:
+            pre.append(f"\t\tip daddr @v_ru {actions[comp.ru_exit]}")
         pre += ["\t\tip daddr @d_ru return", "\t\tip daddr @n_ru return"]
         pre += [x for x in net_lines if "@n_blk " not in x]
     if comp.default:
@@ -226,11 +262,18 @@ def nft_conf(s: Session, comp: Compiled) -> str:
     out.append("\n".join(pre) + "\n")
     out.extend(chains)
     lo, hi = exits.TPROXY_BASE_PORT, exits.TPROXY_BASE_PORT + 999
+    watch = ""
+    if comp.ru_exit:
+        tuple_ = "ip saddr . tcp sport . ip daddr . tcp dport"
+        watch = (f'\t\tiifname "awg0" oifname "{wan}" tcp flags & (syn | ack) == syn jump ru_watch\n')
+        out.append("\tchain ru_watch {\n\t\tip daddr @n_ru goto ru_syn\n\t\tip daddr @d_ru goto ru_syn\n\t}\n")
+        out.append(f"\tchain ru_syn {{\n\t\t{tuple_} @syn_seen add @ru_cand {{ ip daddr . tcp dport }}\n"
+                   f"\t\tupdate @syn_seen {{ {tuple_} }}\n\t}}\n")
     out.append(
         "\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n"
         f"\t\tmeta l4proto {{ tcp, udp }} th dport {lo}-{hi} meta mark != {TPROXY_MARK} drop\n\t}}\n\n"
         "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n"
-        "\t\ttcp flags syn tcp option maxseg size set rt mtu\n\t}\n\n"
+        f"\t\ttcp flags syn tcp option maxseg size set rt mtu\n{watch}\t}}\n\n"
         "\tchain post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n"
         f'\t\tip saddr {subnet} oifname "{wan}" masquerade\n'
         f'\t\tip saddr {subnet} oifname "cx*" masquerade\n\t}}\n'

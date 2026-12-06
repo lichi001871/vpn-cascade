@@ -22,13 +22,14 @@ def create_app(start_background: bool = True) -> FastAPI:
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
-        task = None
+        tasks = []
         if start_background and os.environ.get("CASCADE_NO_LOOP") != "1":
+            from . import rufallback
             from .monitor import loop
 
-            task = asyncio.create_task(loop())
+            tasks = [asyncio.create_task(loop()), asyncio.create_task(rufallback.loop())]
         yield
-        if task:
+        for task in tasks:
             task.cancel()
 
     app = FastAPI(title="Cascade", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)

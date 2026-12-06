@@ -8,6 +8,7 @@
       <tr v-for="e in exits" :key="e.id">
         <td>{{ e.name }}
           <div v-if="e.default_route" class="small"><span class="badge ok">весь трафик</span></div>
+          <div v-if="e.ru_fallback" class="small"><span class="badge ok">для российских сайтов</span></div>
           <div v-if="e.always_nets" class="muted small" :title="e.always_nets">всегда через него: {{ e.always_nets.trim().split(/\s+/).length }} подсет.</div>
         </td>
         <td><code v-if="e.host">{{ e.host }}:{{ e.port }}</code><span v-else class="muted">не подключён</span></td>
@@ -35,6 +36,22 @@
       </tr>
       <tr v-if="!exits.length"><td colspan="6" class="muted">Выходов пока нет</td></tr>
     </table>
+  </div>
+
+  <div v-if="exits.some((e) => e.ru_fallback)" class="card">
+    <div class="row"><h2>Российские сайты через выход</h2><span class="spacer" />
+      <button v-if="ruVia.length" @click="clearRuVia()">Сбросить все</button></div>
+    <p class="muted small">Адреса, которые не открылись с входного узла, но открылись через выход «Для российских сайтов».
+      Они идут через выход 24 часа, потом снова напрямую и при неудаче проверяются заново.</p>
+    <table v-if="ruVia.length">
+      <tr><th>Адрес</th><th>Выход</th><th>С</th><th>До</th><th></th></tr>
+      <tr v-for="v in ruVia" :key="v.ip">
+        <td><code>{{ v.ip }}:{{ v.port }}</code></td><td>{{ v.exit_name }}</td>
+        <td class="muted small">{{ fmtDate(v.since * 1000) }}</td><td class="muted small">{{ fmtDate(v.until * 1000) }}</td>
+        <td style="text-align: right"><button @click="clearRuVia(v.ip)">Сбросить</button></td>
+      </tr>
+    </table>
+    <p v-else class="muted small">Пока таких адресов нет.</p>
   </div>
 
   <!-- new exit -->
@@ -91,6 +108,10 @@
         <input type="checkbox" v-model="settingsForm.default_fallback" /> Если выход недоступен — временно пускать напрямую
       </label>
       <p v-if="settingsForm.default_route && !settingsForm.default_fallback" class="muted small" style="margin-left: 22px">Пока выход недоступен, трафик не по правилам не пойдёт никуда: адрес входного узла не светится.</p>
+
+      <label class="check" style="margin-top: 12px"><input type="checkbox" v-model="settingsForm.ru_fallback" /> <b>Для российских сайтов</b></label>
+      <p class="muted small">Если российский сайт не открывается с входного узла (некоторые сайты не пускают адреса дата-центров), он автоматически пойдёт через этот выход.
+        Нужен выход с адресом, который такие сайты пускают, например у обычного российского провайдера. Работает при включённой настройке «Российские сайты всегда напрямую».</p>
 
       <label class="f" style="margin-top: 12px"><span>Подсети, которые всегда идут через этот выход (по одной в строке; проверяются раньше всех правил)</span>
         <textarea v-model="settingsForm.always_nets" rows="6" style="width: 100%; font-family: monospace" placeholder="91.108.4.0/22&#10;149.154.160.0/20&#10;8.8.8.8"></textarea>
@@ -181,6 +202,7 @@ const joinFor = ref(null)
 const job = ref(null)
 const settingsFor = ref(null)
 const settingsForm = ref({})
+const ruVia = ref([])
 const busy = ref(false)
 const logEl = ref(null)
 const ssh = ref(blankSsh())
@@ -207,6 +229,7 @@ function sshValid() {
 
 async function load() {
   exits.value = await api('exits')
+  ruVia.value = exits.value.some((e) => e.ru_fallback) ? await api('ru-via') : []
 }
 function openNew() {
   ssh.value = blankSsh()
@@ -286,9 +309,13 @@ function retry() {
   job.value = null
   if (e) openSsh(e)
 }
+async function clearRuVia(ip) {
+  await api('ru-via' + (ip ? '?ip=' + encodeURIComponent(ip) : ''), { method: 'DELETE' })
+  await load()
+}
 function openSettings(e) {
   settingsForm.value = { name: e.name, default_route: e.default_route, default_fallback: e.default_fallback,
-    always_nets: e.always_nets }
+    always_nets: e.always_nets, ru_fallback: e.ru_fallback }
   settingsFor.value = e
 }
 async function saveSettings() {

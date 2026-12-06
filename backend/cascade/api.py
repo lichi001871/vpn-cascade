@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import awg, exits, lists, monitor, remote
+from . import awg, exits, lists, monitor, remote, rufallback
 from .apply import apply, preview
 from .auth import COOKIE, SESSION_TTL, ensure_api_token, login, require_admin, set_admin
 from .config import settings
@@ -294,6 +294,7 @@ def exit_out(s: Session, e: ExitNode) -> dict:
     is_default = node.get("default_exit") == e.id
     return {"default_route": is_default, "default_fallback": bool(node.get("default_exit_fallback", True)),
             "always_nets": "\n".join((e.params or {}).get("always_nets") or []),
+            "ru_fallback": bool((e.params or {}).get("ru_fallback")),
             **_exit_base(s, e)}
 
 
@@ -318,6 +319,7 @@ class ExitPatch(BaseModel):
     default_route: bool | None = None  # all traffic no rule matched goes through this exit
     default_fallback: bool | None = None  # node-wide: go direct while the default exit is down
     always_nets: str | None = None  # IPv4 networks, one per line, always through this exit
+    ru_fallback: bool | None = None  # Russian sites unreachable from the entry go through this exit
 
 
 def parse_nets(text: str) -> list[str]:
@@ -381,6 +383,9 @@ def patch_exit(eid: int, body: ExitPatch, s: Session = Depends(get_session)):
         nets = parse_nets(body.always_nets)
         e.params = {**(e.params or {}), "always_nets": nets}
         log(s, "exit", f"Выход {e.name}: подсетей «всегда через выход» — {len(nets)}")
+    if body.ru_fallback is not None and body.ru_fallback != bool((e.params or {}).get("ru_fallback")):
+        e.params = {**(e.params or {}), "ru_fallback": body.ru_fallback}
+        log(s, "exit", f"Выход {e.name}: «Для российских сайтов» {'включено' if body.ru_fallback else 'выключено'}")
     node = node_settings(s)
     if body.default_fallback is not None:
         node["default_exit_fallback"] = body.default_fallback
@@ -392,6 +397,27 @@ def patch_exit(eid: int, body: ExitPatch, s: Session = Depends(get_session)):
         log(s, "exit", "Остальной трафик снова идёт напрямую с входного узла")
     kv_set(s, "node", node)
     return {"exit": exit_out(s, e), "apply": _auto_apply(s, f"выход {e.name}")}
+
+
+@router.get("/ru-via", dependencies=admin)
+def ru_via_list(s: Session = Depends(get_session)):
+    """Russian addresses that did not open from the entry and now go through the «Для российских сайтов» exit."""
+    names = {e.id: e.name for e in s.scalars(select(ExitNode)).all()}
+    out = [{"ip": ip, **v, "exit_name": names.get(v.get("exit"), "?")} for ip, v in rufallback.active(s).items()]
+    return sorted(out, key=lambda x: -x["since"])
+
+
+@router.delete("/ru-via", dependencies=admin)
+def ru_via_clear(ip: str | None = None, s: Session = Depends(get_session)):
+    """Forget one address (?ip=) or all: they go direct again and are re-checked when they fail."""
+    via = rufallback.active(s)
+    if ip:
+        via.pop(ip, None)
+    else:
+        via = {}
+    kv_set(s, rufallback.KV, via)
+    log(s, "ru", f"Сброшены российские адреса через выход: {ip or 'все'}")
+    return {"apply": _auto_apply(s, "российские адреса через выход")}
 
 
 @router.post("/exits/{eid}/rejoin", dependencies=admin)
