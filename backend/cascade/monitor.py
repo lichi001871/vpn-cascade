@@ -21,7 +21,7 @@ from . import exits
 from .config import settings
 from .models import ExitNode, Monitor, Rule
 from .render import check_proxy_port
-from .state import log
+from .state import log, node_settings
 
 FAILS_TO_SWITCH = 2
 OKS_TO_RETURN = 3
@@ -120,9 +120,18 @@ async def check_exit(s: Session, e: ExitNode) -> dict:
         state, detail = await probe(PROBE_URL, proxy=f"http://127.0.0.1:{check_proxy_port(e.id)}")
     new = "ok" if state == "ok" else "down"
     e.latency_ms = int((time.monotonic() - t0) * 1000) if new == "ok" else None
-    if new != e.status:
-        log(s, "exit", f"Выход {e.name}: {e.status} → {new} ({detail})")
+    old = e.status
+    if new != old:
+        log(s, "exit", f"Выход {e.name}: {old} → {new} ({detail})")
     e.status = new
+    node = node_settings(s)
+    if (old == "down") != (new == "down") and node.get("default_exit") == e.id \
+            and node.get("default_exit_fallback", True):
+        # the default exit went down or came back: the rest of the traffic goes direct or back to it
+        from .apply import apply
+
+        s.flush()
+        apply(s, f"выход {e.name}: {new}")
     return {"status": e.status, "latency_ms": e.latency_ms, "detail": detail}
 
 

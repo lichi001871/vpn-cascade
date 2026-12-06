@@ -280,6 +280,14 @@ def join_command(s: Session, e: ExitNode) -> str:
 
 
 def exit_out(s: Session, e: ExitNode) -> dict:
+    node = node_settings(s)
+    is_default = node.get("default_exit") == e.id
+    return {"default_route": is_default, "default_fallback": bool(node.get("default_exit_fallback", True)),
+            "always_nets": "\n".join((e.params or {}).get("always_nets") or []),
+            **_exit_base(s, e)}
+
+
+def _exit_base(s: Session, e: ExitNode) -> dict:
     return {"id": e.id, "name": e.name, "host": e.host, "transport": e.transport, "port": e.port,
             "sni": e.params.get("sni", ""), "enabled": e.enabled, "status": e.status, "latency_ms": e.latency_ms,
             "joined_at": e.joined_at, "last_seen": e.last_seen, "installing": remote.running(e.id),
@@ -297,6 +305,28 @@ class ExitPatch(BaseModel):
     name: str | None = None
     enabled: bool | None = None
     host: str | None = None
+    default_route: bool | None = None  # all traffic no rule matched goes through this exit
+    default_fallback: bool | None = None  # node-wide: go direct while the default exit is down
+    always_nets: str | None = None  # IPv4 networks, one per line, always through this exit
+
+
+def parse_nets(text: str) -> list[str]:
+    out: list[str] = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            net = ipaddress.ip_network(line, strict=False)
+        except ValueError:
+            raise HTTPException(400, f"Строка {n}: «{line}» — не IPv4-подсеть или адрес") from None
+        if net.version != 4:
+            raise HTTPException(400, f"Строка {n}: поддерживаются только IPv4-подсети")
+        if net.prefixlen == 0:
+            raise HTTPException(400, f"Строка {n}: для всего трафика используйте опцию «Весь трафик через этот выход»")
+        if str(net) not in out:
+            out.append(str(net))
+    return out
 
 
 @router.get("/exits/transports", dependencies=admin)
@@ -337,6 +367,20 @@ def patch_exit(eid: int, body: ExitPatch, s: Session = Depends(get_session)):
         e.host = body.host.strip()
     if body.enabled is not None:
         e.enabled = body.enabled
+    if body.always_nets is not None:
+        nets = parse_nets(body.always_nets)
+        e.params = {**(e.params or {}), "always_nets": nets}
+        log(s, "exit", f"Выход {e.name}: подсетей «всегда через выход» — {len(nets)}")
+    node = node_settings(s)
+    if body.default_fallback is not None:
+        node["default_exit_fallback"] = body.default_fallback
+    if body.default_route is True:
+        node["default_exit"] = e.id
+        log(s, "exit", f"Весь трафик (кроме правил) идёт через выход {e.name}")
+    elif body.default_route is False and node.get("default_exit") == e.id:
+        node["default_exit"] = None
+        log(s, "exit", "Остальной трафик снова идёт напрямую с входного узла")
+    kv_set(s, "node", node)
     return {"exit": exit_out(s, e), "apply": _auto_apply(s, f"выход {e.name}")}
 
 
@@ -354,6 +398,10 @@ def delete_exit(eid: int, s: Session = Depends(get_session)):
     used = s.scalars(select(Rule).where((Rule.target == f"exit:{eid}") | (Rule.auto_target == f"exit:{eid}"))).all()
     if used:
         raise HTTPException(400, "Выход используется в правилах: " + ", ".join(r.name for r in used))
+    node = node_settings(s)
+    if node.get("default_exit") == eid:
+        node["default_exit"] = None
+        kv_set(s, "node", node)
     s.delete(e)
     log(s, "exit", f"Удалён выход {e.name}")
     return {"apply": _auto_apply(s, f"удалён выход {e.name}")}

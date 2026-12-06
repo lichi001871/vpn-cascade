@@ -71,6 +71,10 @@ class Target:
 class Compiled:
     targets: dict[str, Target]
     warnings: list[str]
+    # (target name, nets) that always go to that exit, checked before any rule
+    always: list[tuple[str, list[str]]] = field(default_factory=list)
+    # target name for everything no rule matched (None = direct)
+    default: str | None = None
 
     def ordered(self) -> list[Target]:
         return sorted(self.targets.values(), key=lambda t: (t.priority, t.name))
@@ -110,7 +114,35 @@ def compile_rules(s: Session) -> Compiled:
                 domain_owner[d] = name
                 t.domains.add(d)
         t.nets.update(nets)
-    return Compiled(targets, warnings)
+
+    def ensure(e: ExitNode) -> str:
+        name = exits.tag(e.id)
+        if name not in targets:
+            targets[name] = Target(name=name, priority=10**9, exit=e)
+        return name
+
+    always: list[tuple[str, list[str]]] = []
+    for e in sorted(exits_by_id.values(), key=lambda x: x.id):
+        nets = (e.params or {}).get("always_nets") or []
+        if not nets:
+            continue
+        if not (e.enabled and e.host):
+            warnings.append(f"Выход «{e.name}» выключен или не подключён: его подсети «всегда через выход» идут по общим правилам")
+            continue
+        always.append((ensure(e), list(nets)))
+
+    node = node_settings(s)
+    default = None
+    did = node.get("default_exit")
+    if did:
+        e = exits_by_id.get(int(did))
+        if e is None or not e.enabled or not e.host:
+            warnings.append("Выход для всего трафика выключен или не подключён: остальной трафик идёт напрямую")
+        elif e.status == "down" and node.get("default_exit_fallback", True):
+            warnings.append(f"Выход «{e.name}» недоступен: остальной трафик временно идёт напрямую")
+        else:
+            default = ensure(e)
+    return Compiled(targets, warnings, always, default)
 
 
 # ------------------------------------------------------------------ nftables
@@ -133,12 +165,16 @@ def nft_conf(s: Session, comp: Compiled) -> str:
     for t in comp.ordered():
         out.append(_set(f"d_{t.name}", [], False))
         out.append(_set(f"n_{t.name}", sorted(t.nets, key=lambda n: ipaddress.ip_network(n)), True))
+    for name, nets in comp.always:
+        out.append(_set(f"a_{name}", sorted(set(nets), key=lambda n: ipaddress.ip_network(n)), True))
 
     pre = ['\tchain pre {', '\t\ttype filter hook prerouting priority mangle; policy accept;',
            '\t\tiifname != "awg0" return',
            '\t\tip daddr @local_nets return',
            f'\t\tmeta l4proto {{ tcp, udp }} socket transparent 1 meta mark set {TPROXY_MARK} accept']
     chains = []
+    actions: dict[str, str] = {}
+    rule_lines: list[str] = []
     for t in comp.ordered():
         if t.name == "dir":
             action = "return"
@@ -157,8 +193,14 @@ def nft_conf(s: Session, comp: Compiled) -> str:
             body += [f"\t\tmeta l4proto tcp tproxy ip to 127.0.0.1:{port} meta mark set {TPROXY_MARK} accept",
                      f"\t\tmeta l4proto udp tproxy ip to 127.0.0.1:{port} meta mark set {TPROXY_MARK} accept"]
             chains.append(f"\tchain to_{t.name} {{\n" + "\n".join(body) + "\n\t}\n")
-        pre.append(f"\t\tip daddr @d_{t.name} {action}")
-        pre.append(f"\t\tip daddr @n_{t.name} {action}")
+        actions[t.name] = action
+        rule_lines.append(f"\t\tip daddr @d_{t.name} {action}")
+        rule_lines.append(f"\t\tip daddr @n_{t.name} {action}")
+    # order: subnets pinned to an exit, then rules by priority, then the default exit for the rest
+    pre += [f"\t\tip daddr @a_{name} {actions[name]}" for name, _ in comp.always]
+    pre += rule_lines
+    if comp.default:
+        pre.append(f"\t\t{actions[comp.default]}")
     pre.append("\t}\n")
     out.append("\n".join(pre) + "\n")
     out.extend(chains)

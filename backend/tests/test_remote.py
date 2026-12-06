@@ -95,7 +95,8 @@ def test_unreachable_host(app_client):
         return job
 
     job = asyncio.run(go())
-    assert job.state == "error" and "подключиться" in job.error.lower()
+    assert job.state == "error"
+    assert any(w in job.error for w in ("отклонено", "Порт SSH не отвечает", "подключиться")), job.error
 
 
 def test_install_endpoint_validation(app_client):

@@ -72,11 +72,16 @@ def remote_command(user: str, join_token: str) -> str:
     return f"{cmd}; rc=$?; rm -f {REMOTE_PATH}; exit $rc"
 
 
-def _friendly(e: BaseException) -> str:
+def _friendly(e: BaseException, connected: bool = True) -> str:
     if isinstance(e, asyncssh.PermissionDenied):
         return "Сервер не принял логин, пароль или ключ"
     if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+        if not connected:
+            return ("Порт SSH не отвечает. Проверьте адрес и порт SSH; часто порт закрыт файрволом "
+                    "в панели провайдера или SSH слушает другой порт")
         return "Сервер не ответил вовремя"
+    if isinstance(e, ConnectionRefusedError):
+        return "Соединение отклонено: на этом порту SSH не запущен"
     if isinstance(e, asyncssh.KeyImportError):
         return "Не удалось прочитать SSH-ключ (поддерживаются ключи OpenSSH и PEM без пароля или с паролем в поле «Пароль»)"
     if isinstance(e, OSError):
@@ -140,7 +145,7 @@ async def _run(job: Job, *args) -> None:
     try:
         await _install(job, *args)
     except Exception as e:  # noqa: BLE001
-        job.state, job.error = "error", _friendly(e)
+        job.state, job.error = "error", _friendly(e, connected=bool(job.host_key))
         job.add("Ошибка: " + job.error)
     finally:
         job.finished = time.time()

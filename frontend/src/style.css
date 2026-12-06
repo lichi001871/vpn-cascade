@@ -88,3 +88,4 @@ pre { background: var(--bg); padding: 10px; border-radius: 6px; overflow: auto; 
   .side .brand { width: 100%; padding-bottom: 8px; }
   main { padding: 16px; }
 }
+label.check { display: block; margin: 8px 0 4px; cursor: pointer; }

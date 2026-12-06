@@ -6,7 +6,10 @@
     <table>
       <tr><th>Имя</th><th>Адрес</th><th>Транспорт</th><th>Состояние</th><th>Последний сигнал</th><th></th></tr>
       <tr v-for="e in exits" :key="e.id">
-        <td>{{ e.name }}</td>
+        <td>{{ e.name }}
+          <div v-if="e.default_route" class="small"><span class="badge ok">весь трафик</span></div>
+          <div v-if="e.always_nets" class="muted small" :title="e.always_nets">всегда через него: {{ e.always_nets.trim().split(/\s+/).length }} подсет.</div>
+        </td>
         <td><code v-if="e.host">{{ e.host }}:{{ e.port }}</code><span v-else class="muted">не подключён</span></td>
         <td>{{ NAMES[e.transport] || e.transport }}<div class="muted small">{{ e.sni }}</div></td>
         <td>
@@ -24,6 +27,7 @@
             {{ e.host ? 'Переустановить' : 'Установить по SSH' }}
           </button>
           <button v-if="e.join_command" @click="joinFor = e">Команда вручную</button>
+          <button @click="openSettings(e)">Настройки</button>
           <button v-if="e.host" @click="check(e)">Проверить</button>
           <button @click="toggle(e)">{{ e.enabled ? 'Выключить' : 'Включить' }}</button>
           <button class="danger" @click="del(e)">Удалить</button>
@@ -71,6 +75,30 @@
       <div class="row">
         <button class="primary" :disabled="busy" @click="install(sshFor)">Установить</button>
         <button @click="sshFor = null">Отмена</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- exit settings -->
+  <div v-if="settingsFor" class="modal-bg" @click.self="settingsFor = null">
+    <div class="modal">
+      <h2>Выход «{{ settingsFor.name }}»</h2>
+      <label class="f"><span>Имя</span><input v-model="settingsForm.name" /></label>
+
+      <label class="check"><input type="checkbox" v-model="settingsForm.default_route" /> <b>Весь трафик через этот выход</b></label>
+      <p class="muted small">Всё, что не попало в правила, пойдёт через этот выход, а не напрямую с входного узла. Правила «напрямую» и «блокировать» продолжают работать. Такая опция может стоять только у одного выхода: у остальных она снимется.</p>
+      <label v-if="settingsForm.default_route" class="check" style="margin-left: 22px">
+        <input type="checkbox" v-model="settingsForm.default_fallback" /> Если выход недоступен — временно пускать напрямую
+      </label>
+      <p v-if="settingsForm.default_route && !settingsForm.default_fallback" class="muted small" style="margin-left: 22px">Пока выход недоступен, трафик не по правилам не пойдёт никуда: адрес входного узла не светится.</p>
+
+      <label class="f" style="margin-top: 12px"><span>Подсети, которые всегда идут через этот выход (по одной в строке; проверяются раньше всех правил)</span>
+        <textarea v-model="settingsForm.always_nets" rows="6" style="width: 100%; font-family: monospace" placeholder="91.108.4.0/22&#10;149.154.160.0/20&#10;8.8.8.8"></textarea>
+      </label>
+
+      <div class="row">
+        <button class="primary" :disabled="busy" @click="saveSettings">Сохранить</button>
+        <button @click="settingsFor = null">Отмена</button>
       </div>
     </div>
   </div>
@@ -151,6 +179,8 @@ const form = ref(null)
 const sshFor = ref(null)
 const joinFor = ref(null)
 const job = ref(null)
+const settingsFor = ref(null)
+const settingsForm = ref({})
 const busy = ref(false)
 const logEl = ref(null)
 const ssh = ref(blankSsh())
@@ -255,6 +285,22 @@ function retry() {
   const e = exits.value.find((x) => x.id === job.value.exit_id)
   job.value = null
   if (e) openSsh(e)
+}
+function openSettings(e) {
+  settingsForm.value = { name: e.name, default_route: e.default_route, default_fallback: e.default_fallback,
+    always_nets: e.always_nets }
+  settingsFor.value = e
+}
+async function saveSettings() {
+  busy.value = true
+  try {
+    await api(`exits/${settingsFor.value.id}`, { method: 'PATCH', body: settingsForm.value })
+    settingsFor.value = null
+    notify('Сохранено')
+    await load()
+  } finally {
+    busy.value = false
+  }
 }
 async function check(e) {
   const r = await api(`exits/${e.id}/check`, { method: 'POST' })
