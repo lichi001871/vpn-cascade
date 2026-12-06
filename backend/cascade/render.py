@@ -271,7 +271,8 @@ def nft_conf(s: Session, comp: Compiled) -> str:
                    f"\t\tupdate @syn_seen {{ {tuple_} }}\n\t}}\n")
     out.append(
         "\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n"
-        f"\t\tmeta l4proto {{ tcp, udp }} th dport {lo}-{hi} meta mark != {TPROXY_MARK} drop\n\t}}\n\n"
+        # tproxy/check ports: only TPROXY-marked packets or the node itself (health checks over lo)
+        f'\t\tiifname != "lo" meta l4proto {{ tcp, udp }} th dport {lo}-{hi} meta mark != {TPROXY_MARK} drop\n\t}}\n\n'
         "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n"
         f"\t\ttcp flags syn tcp option maxseg size set rt mtu\n{watch}\t}}\n\n"
         "\tchain post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n"

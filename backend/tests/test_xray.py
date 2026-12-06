@@ -90,3 +90,9 @@ def test_api_xray_exit(app_client):
     # a rule through it goes via TPROXY like any sing-box exit
     c.post("/api/rules", json={"name": "r", "kind": "cidr", "value": "10.200.0.0/16", "target": f"exit:{e['id']}"})
     assert f"chain to_ex{e['id']}" in c.get("/api/preview").json()["nft"]
+
+
+def test_check_proxy_ports_open_on_loopback(app_client):
+    """Regression: the input rule guarding TPROXY ports also dropped the panel's own health checks over lo."""
+    nft = app_client.get("/api/preview").json()["nft"]
+    assert 'iifname != "lo" meta l4proto { tcp, udp } th dport 12000-12999' in nft
