@@ -108,3 +108,35 @@ def test_install_endpoint_validation(app_client):
     assert c.post(f"/api/exits/{e['id']}/install", json={"host": "1.2.3.4"}).status_code == 400  # no secret
     assert c.post(f"/api/exits/{e['id']}/install", json={"host": "root@1.2.3.4", "password": "x"}).status_code == 400
     assert c.get(f"/api/exits/{e['id']}/install").status_code == 404
+
+
+def test_install_endpoint_passes_full_join_argument(app_client, monkeypatch):
+    """Regression: the panel once passed the bare one-time token, install.sh needs the encoded blob."""
+    import base64 as b64
+
+    c = app_client
+    node = c.get("/api/node").json()
+    node["public_host"] = "203.0.113.10"
+    c.put("/api/node", json=node)
+    e = c.post("/api/exits", json={"name": "X", "transport": "amneziawg"}).json()
+
+    got = {}
+
+    def fake_start(exit_id, target, host, port, user, password, private_key, join_token):
+        got.update(token=join_token, host=host, user=user)
+        return remote.Job(exit_id=exit_id, target=target)
+
+    monkeypatch.setattr(remote, "start", fake_start)
+    r = c.post(f"/api/exits/{e['id']}/install", json={"host": "198.51.100.9", "password": "pw"})
+    assert r.status_code == 200, r.text
+
+    # decode exactly like install.sh: tr '_-' '/+', pad to 4, base64 -d, then jq .u/.t/.p/.x
+    tok = got["token"].translate(str.maketrans("_-", "/+"))
+    tok += "=" * (-len(tok) % 4)
+    blob = json.loads(b64.b64decode(tok))
+    assert blob["u"].startswith("http") and "203.0.113.10" in blob["u"]
+    assert blob["x"] == "amneziawg" and "p" in blob
+    # the one-time token inside is the one the panel accepts on /api/join
+    assert c.post("/api/join", json={"token": blob["t"], "host": "198.51.100.9"}).status_code == 200
+    # and it is the same argument the manual command carries
+    assert got["token"] == e["join_command"].split("--join ")[1]

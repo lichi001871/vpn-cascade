@@ -270,11 +270,18 @@ def _tls_pin() -> str:
     return base64.b64encode(hashlib.sha256(spki).digest()).decode()
 
 
-def join_command(s: Session, e: ExitNode) -> str:
+def join_blob(s: Session, e: ExitNode) -> str:
+    """What `install.sh exit --join` takes: panel URL, one-time token, TLS key pin and transport."""
     node = node_settings(s)
     scheme = "https" if (settings.data_dir / "tls" / "cert.pem").exists() else "http"
     url = f"{scheme}://{node['public_host']}:{settings.port}{settings.base_path}"
-    tok = base64.urlsafe_b64encode(json.dumps({"u": url, "t": e.join_token, "p": _tls_pin(), "x": e.transport}).encode()).decode()
+    return base64.urlsafe_b64encode(
+        json.dumps({"u": url, "t": e.join_token, "p": _tls_pin(), "x": e.transport}).encode()).decode()
+
+
+def join_command(s: Session, e: ExitNode) -> str:
+    node = node_settings(s)
+    tok = join_blob(s, e)
     install = node.get("install_url") or "https://github.com/lichi001871/vpn-cascade/releases/latest/download/install.sh"
     return f"curl -fsSL {install} | sudo bash -s -- exit --join {tok}"
 
@@ -434,7 +441,7 @@ async def install_exit(eid: int, body: InstallIn, s: Session = Depends(get_sessi
         raise HTTPException(400, "Адрес сервера: IP или имя без логина и порта")
     if not e.join_token:  # already joined: reinstall with a fresh one-time token
         e.join_token = secrets.token_urlsafe(24)
-    token = e.join_token
+    token = join_blob(s, e)  # the full --join argument, not the bare one-time token
     target = f"{body.user}@{host}"
     log(s, "exit", f"Установка выхода {e.name} по SSH на {target} запущена")
     s.commit()  # the exit calls /api/join with this token while the job runs
