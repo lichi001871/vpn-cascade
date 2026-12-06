@@ -127,3 +127,58 @@ def test_api_import_exit(app_client):
 
     with session_scope() as s:
         assert exits.entry_src(s.get(ExitNode, e["id"])) == "10.7.0.2"
+
+
+# ---- variants of the original AmneziaVPN key (vpn://…)
+
+def _key(obj, compress=True):
+    import base64
+
+    raw = json.dumps(obj, ensure_ascii=False).encode()
+    if compress:
+        raw = awg._q_compress(raw)
+    return "vpn://" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+FIELDS = {"client_priv_key": "Y2xpZW50cHJpdmF0ZWtleWNsaWVudHByaXZhdGVrZXkwMA==", "client_ip": "10.8.1.3",
+          "server_pub_key": "c2VydmVycHVibGlja2V5c2VydmVycHVibGlja2V5MDA=", "psk_key": "cHNr" * 11,
+          "hostName": "203.0.113.77", "port": 39123, "Jc": "3", "Jmin": "10", "Jmax": "30",
+          "S1": "15", "S2": "72", "H1": "11", "H2": "22", "H3": "33", "H4": "44"}
+
+
+def test_key_with_fields_only_and_uncompressed():
+    data = {"containers": [{"container": "amnezia-awg", "awg": {"port": "39123", "transport_proto": "udp",
+                                                                "last_config": json.dumps(FIELDS)}}],
+            "defaultContainer": "amnezia-awg", "description": "Сервер дома", "hostName": "203.0.113.77"}
+    for k in (_key(data), _key(data, compress=False)):
+        r = awgimport.parse(k)
+        assert r["host"] == "203.0.113.77" and r["port"] == 39123 and r["address"] == "10.8.1.3"
+        assert "H4 = 44" in r["conf"] and "PresharedKey = cHNr" in r["conf"] and r["name"] == "Сервер дома"
+    # pasted with line breaks / spaces, or with standard base64 alphabet
+    k = _key(data)
+    assert awgimport.parse(k[:40] + "\n  " + k[40:])["address"] == "10.8.1.3"
+
+
+def test_key_with_config_text_and_placeholders():
+    conf = AWG_CONF.replace("198.51.100.20", "$SERVER_IP_ADDRESS")
+    data = {"containers": [{"container": "amnezia-awg2", "awg": {"last_config": json.dumps(
+        {"config": conf, "hostName": "198.51.100.21", "port": 41111})}}], "defaultContainer": "amnezia-awg2"}
+    r = awgimport.parse(_key(data))
+    assert r["host"] == "198.51.100.21" and "$" not in r["conf"]
+
+
+def test_old_wireguard_container():
+    data = {"containers": [{"container": "amnezia-wireguard", "wireguard": {"last_config": json.dumps(
+        {"config": WG_CONF})}}]}
+    assert awgimport.parse(_key(data))["summary"].startswith("WireGuard")
+
+
+@pytest.mark.parametrize("data,err", [
+    ({"containers": [{"container": "amnezia-awg", "awg": {"port": "1"}}], "credentials": {"userName": "root"}},
+     "полного доступа"),
+    ({"api_config": {"service": "amnezia-free"}, "containers": []}, "сервиса Amnezia"),
+    ({"containers": [{"container": "amnezia-xray", "xray": {"last_config": "{}"}}]}, "Xray"),
+])
+def test_unsupported_keys(data, err):
+    with pytest.raises(awgimport.ImportError_, match=err):
+        awgimport.parse(_key(data))

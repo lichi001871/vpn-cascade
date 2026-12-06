@@ -46,41 +46,104 @@ def _sections(text: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     return iface, peer
 
 
-def _from_vpn_key(key: str) -> tuple[str, str]:
+# client-side AmneziaWG parameters as Amnezia stores them in last_config / the container (any version)
+AWG_KEYS = ["Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5"]
+
+
+def decode_key(key: str) -> dict:
+    """vpn:// key -> JSON, the way AmneziaVPN reads it: base64url, then qUncompress if it is compressed
+    (older and some third-party keys are plain base64 JSON)."""
+    import base64
+    import zlib
+
+    b = "".join(key.strip().split())
+    if b[:6].lower() == "vpn://":
+        b = b[6:]
+    b = b.replace("+", "-").replace("/", "_").rstrip("=")
     try:
-        data = awg.decode_vpn_link(key.strip())
+        raw = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4))
     except Exception:  # noqa: BLE001
-        raise ImportError_("не удалось разобрать ключ vpn://") from None
-    for c in data.get("containers") or []:
+        raise ImportError_("ключ vpn:// повреждён: это не base64") from None
+    for attempt in (lambda d: zlib.decompress(d[4:]), zlib.decompress, lambda d: d):
+        try:
+            data = json.loads(attempt(raw).decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(data, dict):
+            return data
+    raise ImportError_("не удалось разобрать ключ vpn:// (скопируйте его целиком, без обрезки)")
+
+
+def _conf_from_fields(last: dict, srv: dict, data: dict) -> str:
+    """Some keys carry only fields (no ready config text): build the client config like AmneziaVPN does."""
+    host = last.get("hostName") or data.get("hostName") or ""
+    port = last.get("port") or srv.get("port") or ""
+    need = {"client_priv_key": last.get("client_priv_key"), "server_pub_key": last.get("server_pub_key"),
+            "client_ip": last.get("client_ip"), "hostName": host, "port": port}
+    miss = [k for k, v in need.items() if not v]
+    if miss:
+        return ""
+    ip = str(last["client_ip"]).split("/")[0]
+    lines = ["[Interface]", f"Address = {ip}/32", f"PrivateKey = {last['client_priv_key']}"]
+    for k in AWG_KEYS:  # client-side values win over the server's
+        v = last.get(k, srv.get(k, ""))
+        if str(v).strip() != "":
+            lines.append(f"{k} = {v}")
+    lines += ["", "[Peer]", f"PublicKey = {last['server_pub_key']}"]
+    if last.get("psk_key"):
+        lines.append(f"PresharedKey = {last['psk_key']}")
+    lines += ["AllowedIPs = 0.0.0.0/0", f"Endpoint = {host}:{port}"]
+    return "\n".join(lines) + "\n"
+
+
+def _from_vpn_key(key: str) -> tuple[str, str]:
+    data = decode_key(key)
+    if data.get("api_config") or data.get("auth_data") or data.get("api_key"):
+        raise ImportError_("это ключ сервиса Amnezia (Amnezia Free / Premium): подключить можно только свой сервер")
+    containers = data.get("containers") or []
+    default = data.get("defaultContainer")
+    containers = sorted(containers, key=lambda c: c.get("container") != default)  # the default one first
+    for c in containers:
         for proto in ("awg", "wireguard"):
             srv = c.get(proto)
-            if not isinstance(srv, dict) or not srv.get("last_config"):
+            if not isinstance(srv, dict):
                 continue
-            try:
-                last = json.loads(srv["last_config"])
-            except ValueError:
+            last = srv.get("last_config")
+            if isinstance(last, str):
+                try:
+                    last = json.loads(last)
+                except ValueError:
+                    last = None
+            if not isinstance(last, dict):
                 continue
+            host = last.get("hostName") or data.get("hostName") or ""
             conf = last.get("config") or ""
             if "[Interface]" not in conf:
+                conf = _conf_from_fields(last, srv, data)
+            if not conf:
                 continue
-            # Amnezia keeps DNS as placeholders in the text; the endpoint may be one too
-            host = last.get("hostName") or data.get("hostName") or ""
-            port = str(last.get("port") or srv.get("port") or "")
+            # AmneziaVPN fills these placeholders on the client side
             conf = conf.replace("$PRIMARY_DNS", "1.1.1.1").replace("$SECONDARY_DNS", "1.0.0.1")
             if host:
                 conf = conf.replace("$SERVER_IP_ADDRESS", host)
+            port = last.get("port") or srv.get("port")
+            if port:
+                conf = conf.replace("$AWG_SERVER_PORT", str(port)).replace("$WIREGUARD_SERVER_PORT", str(port))
             return conf, data.get("description") or ""
-    kinds = [c.get("container") for c in data.get("containers") or []]
-    if any("xray" in str(k) for k in kinds):
+    kinds = [str(c.get("container")) for c in containers]
+    if any("xray" in k or "reality" in k for k in kinds):
         raise ImportError_("в ключе сервер Xray: подключите его как «Готовый сервер Xray» по ссылке vless://")
-    raise ImportError_(f"в ключе нет AmneziaWG или WireGuard (есть: {', '.join(map(str, kinds)) or 'ничего'})")
+    if any("awg" in k or "wireguard" in k for k in kinds):
+        raise ImportError_("в ключе нет данных клиента. Похоже, это ключ полного доступа к серверу: "
+                           "в AmneziaVPN выберите «Поделиться» → протокол AmneziaWG → ключ для подключения")
+    raise ImportError_(f"в ключе нет AmneziaWG или WireGuard (есть: {', '.join(kinds) or 'ничего'})")
 
 
 def parse(text: str) -> dict:
     """-> {"conf": text for `awg setconf`, "address": "10.8.1.5", "host", "port", "summary", "name"}"""
     text = (text or "").strip()
     name = ""
-    if text.startswith("vpn://"):
+    if text[:6].lower() == "vpn://":
         text, name = _from_vpn_key(text)
     if "[Interface]" not in text and "[interface]" not in text.lower():
         raise ImportError_("нужен ключ vpn:// из AmneziaVPN или текст файла конфигурации (.conf) с [Interface] и [Peer]")
