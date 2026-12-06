@@ -24,11 +24,11 @@ def create_app(start_background: bool = True) -> FastAPI:
     async def lifespan(_app: FastAPI):
         tasks = []
         if start_background and os.environ.get("CASCADE_NO_LOOP") != "1":
-            from . import rufallback, traffic
+            from . import rufallback, sysstat, traffic
             from .monitor import loop
 
             tasks = [asyncio.create_task(loop()), asyncio.create_task(rufallback.loop()),
-                     asyncio.create_task(traffic.loop())]
+                     asyncio.create_task(traffic.loop()), asyncio.create_task(sysstat.loop())]
         yield
         for task in tasks:
             task.cancel()

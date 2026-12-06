@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -126,3 +126,15 @@ class TrafficHour(Base):
     ref: Mapped[int] = mapped_column(Integer)  # Client.id / ExitNode.id
     up: Mapped[int] = mapped_column(BigInteger, default=0)
     down: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class ServerSample(Base):
+    """Entry node load, one row a minute (see sysstat.py)."""
+    __tablename__ = "server_samples"
+    ts: Mapped[int] = mapped_column(Integer, primary_key=True)  # unix time
+    cpu: Mapped[float] = mapped_column(Float)  # % busy over the last minute, all cores
+    load1: Mapped[float] = mapped_column(Float)
+    mem_used: Mapped[int] = mapped_column(BigInteger)
+    mem_total: Mapped[int] = mapped_column(BigInteger)
+    disk_used: Mapped[int] = mapped_column(BigInteger)
+    disk_total: Mapped[int] = mapped_column(BigInteger)

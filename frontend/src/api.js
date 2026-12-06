@@ -59,3 +59,11 @@ export function targetLabel(t, exits) {
   }
   return t
 }
+
+const UNITS = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ']
+export function fmtBytes(v) {
+  if (!v) return '0'
+  const k = Math.min(Math.floor(Math.log(v) / Math.log(1024)), UNITS.length - 1)
+  const x = v / 1024 ** k
+  return `${x.toFixed(x < 10 && k > 0 ? 1 : 0).replace('.', ',')} ${UNITS[k]}`
+}

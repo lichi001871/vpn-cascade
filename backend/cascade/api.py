@@ -17,12 +17,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import awg, exits, lists, monitor, remote, rufallback, traffic, xraylink
+from . import awg, exits, lists, monitor, remote, rufallback, sysstat, traffic, xraylink
 from .apply import apply, preview
 from .auth import COOKIE, SESSION_TTL, ensure_api_token, login, require_admin, set_admin
 from .config import settings
 from .db import get_session
-from .models import Client, Event, ExitNode, Monitor, Rule
+from .models import Client, Event, ExitNode, Monitor, Rule, ServerSample
 from .state import kv_get, kv_set, log, next_client_ip, node_settings, peer_of, server_side
 
 router = APIRouter(prefix="/api")
@@ -82,6 +82,23 @@ def api_token(s: Session = Depends(get_session)):
 
 
 # ------------------------------------------------------------------ overview / node
+
+SERVER_PERIODS = {"24h": (86400, 300), "7d": (7 * 86400, 3600), "30d": (30 * 86400, 4 * 3600)}
+
+
+@router.get("/server", dependencies=admin)
+def server_load(period: Literal["24h", "7d", "30d"] = "24h", s: Session = Depends(get_session)):
+    """Entry node now (CPU, memory, disk, load, uptime) and averages over the period for the chart."""
+    import time as _t
+
+    span, step = SERVER_PERIODS[period]
+    end = (int(_t.time()) // step + 1) * step
+    now = sysstat.read_now(baseline=False)
+    if now and now["cpu"] is None:  # panel just started: no CPU reading of its own yet, show the last stored one
+        last = s.scalar(select(ServerSample).order_by(ServerSample.ts.desc()).limit(1))
+        now["cpu"] = last.cpu if last else None
+    return {"now": now, "history": sysstat.history(s, end - span, end, step)}
+
 
 @router.get("/overview", dependencies=admin)
 def overview(s: Session = Depends(get_session)):

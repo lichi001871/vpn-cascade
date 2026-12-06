@@ -89,7 +89,7 @@
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { api } from '../api'
+import { api, fmtBytes } from '../api'
 
 const PERIODS = [
   { id: '24h', label: '24 часа' }, { id: '7d', label: '7 дней' }, { id: '30d', label: '30 дней' },
@@ -252,13 +252,6 @@ function moveTip(ev) {
 
 // ---------------------------------------------------------------- formatting
 
-const UNITS = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ']
-function fmtBytes(v) {
-  if (!v) return '0'
-  const k = Math.min(Math.floor(Math.log(v) / Math.log(1024)), UNITS.length - 1)
-  const x = v / 1024 ** k
-  return `${x.toFixed(x < 10 && k > 0 ? 1 : 0).replace('.', ',')} ${UNITS[k]}`
-}
 const MONTHS = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек']
 function bucketLabel(t, long = false) {
   const d = new Date(t * 1000)

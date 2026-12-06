@@ -14,6 +14,8 @@
       <div class="card"><div class="muted small">Мониторы</div><div class="stat">{{ d.counts.monitors }}</div></div>
     </div>
 
+    <ServerCard />
+
     <div class="card">
       <h2>Куда идёт трафик</h2>
       <table>
@@ -37,6 +39,7 @@
 <script setup>
 import { onMounted, ref } from 'vue'
 import { api, fmtDate } from '../api'
+import ServerCard from '../components/ServerCard.vue'
 
 const d = ref(null)
 const exits = ref([])
