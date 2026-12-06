@@ -17,6 +17,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import exits
 from .config import settings
 from .models import ExitNode, Monitor, Rule
 from .render import check_proxy_port
@@ -36,12 +37,15 @@ def _aware(d: datetime | None) -> datetime | None:
     return d
 
 
-async def probe(url: str, proxy: str | None = None, min_speed_kbps: int = 0) -> tuple[str, str]:
-    """-> (state, detail). state: ok | blocked | slow"""
+async def probe(url: str, proxy: str | None = None, min_speed_kbps: int = 0,
+                local_address: str | None = None) -> tuple[str, str]:
+    """-> (state, detail). state: ok | blocked | slow.
+    local_address: source IP to bind (an AmneziaWG exit link address routes the request through that exit)."""
     t0 = time.monotonic()
+    transport = httpx.AsyncHTTPTransport(local_address=local_address) if local_address else None
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT, proxy=proxy, follow_redirects=True, verify=True,
-                                     headers={"User-Agent": "Mozilla/5.0"}) as c:
+        async with httpx.AsyncClient(timeout=TIMEOUT, proxy=proxy, transport=transport, follow_redirects=True,
+                                     verify=True, headers={"User-Agent": "Mozilla/5.0"}) as c:
             async with c.stream("GET", url) as r:
                 ttfb = time.monotonic() - t0
                 got = 0
@@ -110,7 +114,10 @@ async def check_exit(s: Session, e: ExitNode) -> dict:
     if settings.dry_run or not e.host or not e.enabled:
         return {"status": e.status, "latency_ms": e.latency_ms, "detail": "проверка недоступна"}
     t0 = time.monotonic()
-    state, detail = await probe(PROBE_URL, proxy=f"http://127.0.0.1:{check_proxy_port(e.id)}")
+    if exits.is_kernel(e.transport):
+        state, detail = await probe(PROBE_URL, local_address=exits.link_addrs(e.id)[2])
+    else:
+        state, detail = await probe(PROBE_URL, proxy=f"http://127.0.0.1:{check_proxy_port(e.id)}")
     new = "ok" if state == "ok" else "down"
     e.latency_ms = int((time.monotonic() - t0) * 1000) if new == "ok" else None
     if new != e.status:

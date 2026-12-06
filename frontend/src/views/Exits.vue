@@ -8,7 +8,7 @@
       <tr v-for="e in exits" :key="e.id">
         <td>{{ e.name }}</td>
         <td><code v-if="e.host">{{ e.host }}:{{ e.port }}</code><span v-else class="muted">не подключён</span></td>
-        <td>{{ transports[e.transport] ? e.transport : e.transport }}<div class="muted small">{{ e.sni }}</div></td>
+        <td>{{ NAMES[e.transport] || e.transport }}<div class="muted small">{{ e.sni }}</div></td>
         <td>
           <span v-if="!e.enabled" class="badge">выключен</span>
           <span v-else class="badge" :class="{ ok: e.status === 'ok', err: e.status === 'down' }">
@@ -38,8 +38,9 @@
           <option v-for="(v, k) in transports" :key="k" :value="k">{{ v }}</option>
         </select>
       </label>
-      <label class="f"><span>Порт на выходе (пусто — по умолчанию: 443 для VLESS, 8443 для Hysteria2)</span><input v-model.number="form.port" type="number" /></label>
-      <label class="f"><span>SNI (сайт для маскировки; пусто — по умолчанию)</span><input v-model="form.sni" placeholder="www.microsoft.com" /></label>
+      <p v-if="form.transport === 'amneziawg'" class="muted small">Тот же протокол, что у клиентов: свои ключи и параметры маскировки для каждого выхода. Трафик идёт через ядро, без sing-box, поэтому это самый быстрый вариант. На выходе нужен KVM, на OpenVZ/LXC модуль ядра не загрузится.</p>
+      <label class="f"><span>Порт на выходе (пусто — по умолчанию: 443 для VLESS, 8443 для Hysteria2, случайный для AmneziaWG)</span><input v-model.number="form.port" type="number" /></label>
+      <label v-if="form.transport !== 'amneziawg'" class="f"><span>SNI (сайт для маскировки; пусто — по умолчанию)</span><input v-model="form.sni" placeholder="www.microsoft.com" /></label>
       <div class="row"><button class="primary" @click="create">Создать</button><button @click="form = null">Отмена</button></div>
     </div>
   </div>
@@ -49,7 +50,7 @@
       <h2>Установка выхода «{{ joinFor.name }}»</h2>
       <p>Выполните на новом VPS (Ubuntu 22.04/24.04 или Debian 12) под root:</p>
       <pre>{{ joinFor.join_command }}</pre>
-      <p class="muted small">Команда одноразовая: после подключения выход появится в списке с адресом. Порт {{ joinFor.port }} на выходе должен быть открыт.</p>
+      <p class="muted small">Команда одноразовая: после подключения выход появится в списке с адресом. Порт {{ joinFor.port }}/{{ joinFor.transport === 'vless_reality' ? 'tcp' : 'udp' }} на выходе должен быть открыт.</p>
       <div class="row"><button @click="copy(joinFor.join_command)">Скопировать</button><button @click="joinFor = null; load()">Готово</button></div>
     </div>
   </div>
@@ -63,6 +64,7 @@ const exits = ref([])
 const transports = ref({})
 const form = ref(null)
 const joinFor = ref(null)
+const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1' }
 
 async function load() {
   exits.value = await api('exits')

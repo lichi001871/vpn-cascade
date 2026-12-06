@@ -274,7 +274,7 @@ def join_command(s: Session, e: ExitNode) -> str:
     node = node_settings(s)
     scheme = "https" if (settings.data_dir / "tls" / "cert.pem").exists() else "http"
     url = f"{scheme}://{node['public_host']}:{settings.port}{settings.base_path}"
-    tok = base64.urlsafe_b64encode(json.dumps({"u": url, "t": e.join_token, "p": _tls_pin()}).encode()).decode()
+    tok = base64.urlsafe_b64encode(json.dumps({"u": url, "t": e.join_token, "p": _tls_pin(), "x": e.transport}).encode()).decode()
     install = node.get("install_url") or "https://github.com/lichi001871/vpn-cascade/releases/latest/download/install.sh"
     return f"curl -fsSL {install} | sudo bash -s -- exit --join {tok}"
 
@@ -288,7 +288,7 @@ def exit_out(s: Session, e: ExitNode) -> dict:
 
 class ExitIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    transport: Literal["vless_reality", "hysteria2"] = "vless_reality"
+    transport: Literal["vless_reality", "hysteria2", "amneziawg"] = "vless_reality"
     port: int | None = Field(default=None, ge=1, le=65535)
     sni: str = ""
 
@@ -313,7 +313,7 @@ def list_exits(s: Session = Depends(get_session)):
 def create_exit(body: ExitIn, s: Session = Depends(get_session)):
     if not node_settings(s)["public_host"]:
         raise HTTPException(400, "Сначала задайте публичный адрес входного узла в настройках")
-    e = ExitNode(name=body.name, transport=body.transport, port=body.port or exits.DEFAULT_PORTS[body.transport],
+    e = ExitNode(name=body.name, transport=body.transport, port=body.port or exits.default_port(body.transport),
                  params=exits.gen_params(body.transport, body.sni), join_token=secrets.token_urlsafe(24))
     s.add(e)
     s.flush()
@@ -385,8 +385,14 @@ def join(body: JoinIn, request: Request, s: Session = Depends(get_session)):
     e.host, e.join_token, e.joined_at, e.status = host, None, now(), "pending"
     log(s, "exit", f"Выход {e.name} подключён с адреса {host}")
     _auto_apply(s, f"подключён выход {e.name}")
-    return {"id": e.id, "name": e.name, "agent_secret": e.params["agent_secret"], "port": e.port,
-            "transport": e.transport, "singbox": exits.exit_singbox_config(e.transport, e.port, e.params)}
+    out = {"id": e.id, "name": e.name, "agent_secret": e.params["agent_secret"], "port": e.port,
+           "transport": e.transport}
+    if exits.is_kernel(e.transport):
+        net, _, entry_ip = exits.link_addrs(e.id)
+        out.update(awg_conf=exits.awg_exit_conf(e.id, e.port, e.params), link_net=str(net), entry_link_ip=entry_ip)
+    else:
+        out["singbox"] = exits.exit_singbox_config(e.transport, e.port, e.params)
+    return out
 
 
 class HeartbeatIn(BaseModel):

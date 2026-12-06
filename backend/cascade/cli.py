@@ -6,7 +6,7 @@ Secrets are read from stdin (--password-stdin), never from arguments.
   python -m cascade.cli init --public-host 1.2.3.4 --wan-iface eth0 [--awg-port 51820] [--login admin] [--password-stdin]
   python -m cascade.cli apply
   python -m cascade.cli client-add NAME            -> prints vpn:// link and .conf
-  python -m cascade.cli exit-add NAME [--transport vless_reality|hysteria2] [--port N] [--sni HOST]
+  python -m cascade.cli exit-add NAME [--transport vless_reality|hysteria2|amneziawg] [--port N] [--sni HOST]
   python -m cascade.cli serve
 """
 from __future__ import annotations
@@ -94,7 +94,7 @@ def cmd_exit_add(args) -> int:
 
     init_engine()
     with session_scope() as s:
-        e = ExitNode(name=args.name, transport=args.transport, port=args.port or exits.DEFAULT_PORTS[args.transport],
+        e = ExitNode(name=args.name, transport=args.transport, port=args.port or exits.default_port(args.transport),
                      params=exits.gen_params(args.transport, args.sni or ""), join_token=secrets.token_urlsafe(24))
         s.add(e)
         s.flush()
@@ -158,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
 
     e = sub.add_parser("exit-add")
     e.add_argument("name")
-    e.add_argument("--transport", default="vless_reality", choices=["vless_reality", "hysteria2"])
+    e.add_argument("--transport", default="vless_reality", choices=["vless_reality", "hysteria2", "amneziawg"])
     e.add_argument("--port", type=int)
     e.add_argument("--sni")
     e.set_defaults(fn=cmd_exit_add)

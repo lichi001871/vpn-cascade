@@ -24,6 +24,7 @@ class Settings:
     awg_conf: Path = field(default_factory=lambda: Path(_env("CASCADE_AWG_CONF", "/etc/amnezia/amneziawg/awg0.conf")))
     nft_conf: Path = field(default_factory=lambda: Path(_env("CASCADE_NFT_CONF", "/etc/cascade/cascade.nft")))
     dnsmasq_conf: Path = field(default_factory=lambda: Path(_env("CASCADE_DNSMASQ_CONF", "/etc/dnsmasq.d/cascade.conf")))
+    links_conf: Path = field(default_factory=lambda: Path(_env("CASCADE_LINKS_CONF", "/etc/cascade/links.json")))
     singbox_conf: Path = field(default_factory=lambda: Path(_env("CASCADE_SINGBOX_CONF", "/etc/sing-box/config.json")))
     frontend_dir: Path = field(
         default_factory=lambda: Path(_env("CASCADE_FRONTEND_DIR", str(Path(__file__).resolve().parents[2] / "frontend" / "dist")))

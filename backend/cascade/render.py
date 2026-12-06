@@ -4,6 +4,7 @@ Data path on the entry node:
   client --AWG--> awg0 --> dnsmasq (on awg0 address) fills nft sets with resolved IPs
   prerouting(awg0): local nets -> as is; direct set -> as is; block set -> drop;
                     exit N set -> TPROXY to 127.0.0.1:12000+N -> sing-box inbound in-exN -> outbound exN
+                    (AmneziaWG exit N: fwmark 0x1000+N -> routing table 1000+N -> kernel interface cxN)
   everything else -> plain kernel forwarding + masquerade out of the WAN interface
 """
 from __future__ import annotations
@@ -143,9 +144,13 @@ def nft_conf(s: Session, comp: Compiled) -> str:
             action = "return"
         elif t.name == "blk":
             action = "drop"
+        elif exits.is_kernel(t.exit.transport):  # type: ignore[union-attr]
+            # AmneziaWG exit: mark, the routing table for the mark sends it into cxN
+            action = f"goto to_{t.name}"
+            chains.append(f"\tchain to_{t.name} {{\n\t\tmeta mark set {exits.mark(t.exit.id)} accept\n\t}}\n")  # type: ignore[union-attr]
         else:
             action = f"goto to_{t.name}"
-            port = exits.tproxy_port(t.exit.id)  # type: ignore[union-attr]
+            port =exits.tproxy_port(t.exit.id)  # type: ignore[union-attr]
             body = []
             if node.get("block_quic_via_exits", True):
                 body.append("\t\tudp dport 443 drop")
@@ -164,7 +169,8 @@ def nft_conf(s: Session, comp: Compiled) -> str:
         "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n"
         "\t\ttcp flags syn tcp option maxseg size set rt mtu\n\t}\n\n"
         "\tchain post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n"
-        f'\t\tip saddr {subnet} oifname "{wan}" masquerade\n\t}}\n'
+        f'\t\tip saddr {subnet} oifname "{wan}" masquerade\n'
+        f'\t\tip saddr {subnet} oifname "cx*" masquerade\n\t}}\n'
     )
     out.append("}\n")
     return "".join(out)
@@ -196,7 +202,7 @@ def singbox_entry_conf(s: Session, comp: Compiled) -> dict:
     inbounds, outbounds, rules = [], [{"type": "direct", "tag": "direct"}], []
     for t in comp.ordered():
         e = t.exit
-        if e is None:
+        if e is None or exits.is_kernel(e.transport):
             continue
         tag = exits.tag(e.id)
         inbounds.append({"type": "tproxy", "tag": f"in-{tag}", "listen": "127.0.0.1",
@@ -206,7 +212,7 @@ def singbox_entry_conf(s: Session, comp: Compiled) -> dict:
     # all enabled exits get an outbound so the monitor can test them even when no rule uses them
     used = {o["tag"] for o in outbounds}
     for e in s.scalars(select(ExitNode).where(ExitNode.enabled.is_(True))).all():
-        if e.host and exits.tag(e.id) not in used:
+        if e.host and not exits.is_kernel(e.transport) and exits.tag(e.id) not in used:
             outbounds.append(exits.entry_outbound(e.id, e.transport, e.host, e.port, e.params))
     # local mixed proxy per exit for health checks (127.0.0.1 only)
     for o in list(outbounds):
@@ -224,6 +230,16 @@ def check_proxy_port(exit_id: int) -> int:
     return exits.TPROXY_BASE_PORT + 500 + exit_id
 
 
+# ------------------------------------------------------------------ AmneziaWG exit links
+
+def links_conf(s: Session) -> list[dict]:
+    """Kernel interfaces towards AmneziaWG exits, applied by /usr/local/sbin/cascade-links.
+    Every enabled and joined exit gets its link, used by rules or not, so it can be health-checked."""
+    q = select(ExitNode).where(ExitNode.enabled.is_(True)).order_by(ExitNode.id)
+    return [exits.awg_entry_link(e.id, e.host, e.port, e.params)
+            for e in s.scalars(q).all() if e.host and exits.is_kernel(e.transport)]
+
+
 # ------------------------------------------------------------------ all
 
 def render_all(s: Session) -> dict[str, str]:
@@ -232,6 +248,7 @@ def render_all(s: Session) -> dict[str, str]:
     clients = s.scalars(select(Client).where(Client.enabled.is_(True)).order_by(Client.id)).all()
     return {
         "awg": awg.server_conf(ss, [peer_of(c) for c in clients]),
+        "links": json.dumps(links_conf(s), indent=2),
         "nft": nft_conf(s, comp),
         "dnsmasq": dnsmasq_conf(s, comp),
         "singbox": json.dumps(singbox_entry_conf(s, comp), indent=2, ensure_ascii=False),

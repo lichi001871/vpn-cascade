@@ -105,26 +105,59 @@ install_exit() {
   tok=$(printf '%s' "$JOIN" | tr '_-' '/+'); while [ $(( ${#tok} % 4 )) -ne 0 ]; do tok="$tok="; done
   tok=$(printf '%s' "$tok" | base64 -d) || die "bad token"
   url=$(jq -r .u <<<"$tok"); t=$(jq -r .t <<<"$tok"); pin=$(jq -r '.p // ""' <<<"$tok")
+  local want; want=$(jq -r '.x // ""' <<<"$tok")
   local curl_tls=()
   if [ -n "$pin" ]; then curl_tls=(-k --pinnedpubkey "sha256//$pin"); fi
 
+  # everything that can fail goes before the join: the token is one-time
   sysctl_tune
-  install_singbox
+  if [ "$want" = amneziawg ]; then install_amneziawg; else install_singbox; fi
 
   log "joining $url"
   local resp
   resp=$(curl -fsS --max-time 30 "${curl_tls[@]}" -H 'Content-Type: application/json' \
          -d "$(jq -nc --arg t "$t" '{token:$t}')" "$url/api/join") || die "join failed (token used or entry unreachable)"
-  mkdir -p /etc/cascade-exit /etc/sing-box
-  jq '.singbox' <<<"$resp" >/etc/sing-box/config.json
-  chmod 600 /etc/sing-box/config.json
+  mkdir -p /etc/cascade-exit
   jq -c --arg u "$url" --arg p "$pin" '{url:$u, pin:$p, id:.id, secret:.agent_secret}' <<<"$resp" >/etc/cascade-exit/agent.json
   chmod 600 /etc/cascade-exit/agent.json
-  sing-box check -c /etc/sing-box/config.json || die "sing-box config check failed"
 
   local port transport
   port=$(jq -r .port <<<"$resp"); transport=$(jq -r .transport <<<"$resp")
-  if [ "$transport" = hysteria2 ]; then ufw_allow allow "$port/udp"; else ufw_allow allow "$port/tcp"; fi
+  if [ "$transport" = amneziawg ]; then
+    [ "$want" = amneziawg ] || install_amneziawg
+    local wan link_net; wan=$(detect_wan); link_net=$(jq -r .link_net <<<"$resp")
+    mkdir -p /etc/amnezia/amneziawg
+    cat >/etc/cascade-exit/nat.nft <<EOF
+table ip cascade_exit
+delete table ip cascade_exit
+table ip cascade_exit {
+	chain post {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip saddr $link_net oifname "$wan" masquerade
+	}
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		tcp flags syn tcp option maxseg size set rt mtu
+	}
+}
+EOF
+    nft -c -f /etc/cascade-exit/nat.nft || die "nat rules check failed"
+    jq -r '.awg_conf' <<<"$resp" >/etc/amnezia/amneziawg/awg0.conf
+    chmod 600 /etc/amnezia/amneziawg/awg0.conf
+    if systemctl is-active -q sing-box 2>/dev/null; then systemctl disable --now sing-box >/dev/null 2>&1 || true; fi
+    systemctl enable awg-quick@awg0 >/dev/null 2>&1
+    systemctl restart awg-quick@awg0 || die "awg-quick@awg0 failed: journalctl -u awg-quick@awg0"
+    ufw_allow allow "$port/udp"
+    ufw_allow route allow in on awg0 out on "$wan"
+  else
+    [ "$want" = amneziawg ] && install_singbox
+    mkdir -p /etc/sing-box
+    jq '.singbox' <<<"$resp" >/etc/sing-box/config.json
+    chmod 600 /etc/sing-box/config.json
+    sing-box check -c /etc/sing-box/config.json || die "sing-box config check failed"
+    if systemctl is-active -q awg-quick@awg0 2>/dev/null; then systemctl disable --now awg-quick@awg0 >/dev/null 2>&1 || true; fi
+    if [ "$transport" = hysteria2 ]; then ufw_allow allow "$port/udp"; else ufw_allow allow "$port/tcp"; fi
+  fi
 
   # heartbeat agent
   cat >/usr/local/bin/cascade-exit-heartbeat <<'EOF'
@@ -154,8 +187,10 @@ OnUnitActiveSec=60
 WantedBy=timers.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now sing-box >/dev/null 2>&1
-  systemctl restart sing-box
+  if [ "$transport" != amneziawg ]; then
+    systemctl enable sing-box >/dev/null 2>&1
+    systemctl restart sing-box
+  fi
   systemctl enable --now cascade-exit-heartbeat.timer >/dev/null 2>&1
   /usr/local/bin/cascade-exit-heartbeat || log "heartbeat failed (will retry every minute)"
 
@@ -259,11 +294,14 @@ CASCADE_FRONTEND_DIR=$APP/frontend/dist
 EOF
   chmod 600 "$ETC/cascade.env"
 
+  # AmneziaWG links to exits (cxN interfaces, own routing table per exit), applied from links.json
+  install -m 755 "$APP/deploy/cascade-links.sh" /usr/local/sbin/cascade-links
   # policy routing for TPROXY (marked packets are delivered locally to sing-box)
   cat >/usr/local/sbin/cascade-routing <<'EOF'
 #!/bin/sh
 ip rule show | grep -q 'fwmark 0x1 lookup 100' || ip rule add fwmark 0x1 lookup 100 priority 100
 ip route replace local 0.0.0.0/0 dev lo table 100
+/usr/local/sbin/cascade-links /etc/cascade/links.json || echo "cascade-links failed" >&2
 [ -f /etc/cascade/cascade.nft ] && nft -f /etc/cascade/cascade.nft
 exit 0
 EOF

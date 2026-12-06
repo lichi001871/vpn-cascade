@@ -35,10 +35,10 @@ class ApplyResult:
 def _targets() -> dict[str, Path]:
     if settings.dry_run:
         d = settings.render_dir
-        return {"awg": d / "awg0.conf", "nft": d / "cascade.nft", "dnsmasq": d / "dnsmasq-cascade.conf",
-                "singbox": d / "sing-box.json"}
-    return {"awg": settings.awg_conf, "nft": settings.nft_conf, "dnsmasq": settings.dnsmasq_conf,
-            "singbox": settings.singbox_conf}
+        return {"awg": d / "awg0.conf", "links": d / "links.json", "nft": d / "cascade.nft",
+                "dnsmasq": d / "dnsmasq-cascade.conf", "singbox": d / "sing-box.json"}
+    return {"awg": settings.awg_conf, "links": settings.links_conf, "nft": settings.nft_conf,
+            "dnsmasq": settings.dnsmasq_conf, "singbox": settings.singbox_conf}
 
 
 def _run(cmd: list[str] | str, shell: bool = False) -> tuple[bool, str]:
@@ -89,11 +89,12 @@ CHECK = {
 }
 RELOAD = {
     "awg": "awg syncconf awg0 <(awg-quick strip awg0) || systemctl restart awg-quick@awg0",
+    "links": "/usr/local/sbin/cascade-links {path}",
     "nft": "nft -f {path}",
     "dnsmasq": "systemctl restart dnsmasq",  # restart also empties the cache so sets get refilled
     "singbox": "systemctl restart sing-box",
 }
-ORDER = ["awg", "singbox", "nft", "dnsmasq"]
+ORDER = ["awg", "links", "singbox", "nft", "dnsmasq"]
 
 
 def apply(s: Session, reason: str = "") -> ApplyResult:
