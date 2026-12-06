@@ -38,8 +38,8 @@ for i in $(seq 0 $((n - 1))); do
   awg setconf "$ifc" <(g conf)
   # the address may change (a ready server's key replaced): drop any other address first
   addr=$(g address)
-  ip -4 -o address show dev "$ifc" | awk '{print $4}' | grep -vxF "$addr" | while read -r old; do
-    ip address del "$old" dev "$ifc"
+  for old in $(ip -4 -o address show dev "$ifc" | awk '{print $4}'); do
+    [ "$old" = "$addr" ] || ip address del "$old" dev "$ifc"
   done
   ip address replace "$addr" dev "$ifc"
   ip link set dev "$ifc" mtu "$(g mtu)" up
