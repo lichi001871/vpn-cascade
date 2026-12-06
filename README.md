@@ -90,7 +90,7 @@ deploy/build-release.sh        # → dist/cascade-<версия>.tar.gz, dist/ca
 | `/etc/dnsmasq.d/cascade.conf` | генерируется |
 | `/etc/sing-box/config.json` | генерируется |
 
-Перед применением каждый файл проверяется (`nft -c`, `sing-box check`, `dnsmasq --test`). Предыдущая версия сохраняется в `*.prev`, и при ошибке перезапуска делается откат.
+Перед применением каждый файл проверяется (`nft -c`, `sing-box check`, `dnsmasq --test`). Предыдущая версия сохраняется в `/var/lib/cascade/prev/`, и при ошибке перезапуска делается откат. Рядом с самими файлами копии не кладутся: dnsmasq читает все файлы из `/etc/dnsmasq.d`.
 
 ## Разработка
 

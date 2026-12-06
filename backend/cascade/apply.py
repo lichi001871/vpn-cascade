@@ -50,13 +50,23 @@ def _run(cmd: list[str] | str, shell: bool = False) -> tuple[bool, str]:
     return p.returncode == 0, (p.stdout + p.stderr).strip()
 
 
+def _prev(path: Path) -> Path:
+    """Backup location. Not next to the file: dnsmasq reads every file in /etc/dnsmasq.d,
+    so a cascade.conf.prev there would be loaded too and break the service."""
+    return settings.data_dir / "prev" / (path.name + ".prev")
+
+
 def _write(path: Path, text: str) -> bool:
-    """Atomic write with .prev backup. Returns True when content changed."""
+    """Atomic write with a backup in data_dir/prev. Returns True when content changed."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    legacy = path.with_name(path.name + ".prev")  # left by 0.1.0
+    if legacy.exists():
+        legacy.unlink()
     if path.exists() and path.read_text(encoding="utf-8") == text:
         return False
     if path.exists():
-        shutil.copy2(path, path.with_name(path.name + ".prev"))
+        _prev(path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, _prev(path))
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".cascade-")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
@@ -66,7 +76,7 @@ def _write(path: Path, text: str) -> bool:
 
 
 def _restore(path: Path) -> None:
-    prev = path.with_name(path.name + ".prev")
+    prev = _prev(path)
     if prev.exists():
         shutil.copy2(prev, path)
 
