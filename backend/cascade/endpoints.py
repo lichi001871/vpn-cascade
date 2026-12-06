@@ -54,6 +54,27 @@ async def current(iface: str) -> tuple[str, str] | None:
     return None
 
 
+async def router_via_client(s, e) -> str | None:
+    """A router exit that reached the entry from inside the clients' tunnel: the router is itself a client
+    of this entry and sends everything (the exit link too) through it. Returns the client's name."""
+    import ipaddress as ip
+
+    from .models import Client
+    from .state import node_settings
+
+    cur = await current(exits.iface(e.id))
+    if cur is None:
+        return None
+    try:
+        addr = ip.ip_address(cur[1])
+        if addr not in ip.ip_network(node_settings(s)["awg_subnet"], strict=False):
+            return None
+    except ValueError:
+        return None
+    c = s.scalar(select(Client).where(Client.ip == str(addr)))
+    return c.name if c else str(addr)
+
+
 async def refresh(s) -> list[str]:
     """Re-point kernel exits whose server is a name. Returns the names of exits that were changed."""
     if settings.dry_run:

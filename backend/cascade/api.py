@@ -295,6 +295,7 @@ def exit_out(s: Session, e: ExitNode) -> dict:
     return {"default_route": is_default, "default_fallback": bool(node.get("default_exit_fallback", True)),
             "always_nets": "\n".join((e.params or {}).get("always_nets") or []),
             "ru_fallback": bool((e.params or {}).get("ru_fallback")),
+            "router_loop": (e.params or {}).get("router_loop"),
             **_exit_base(s, e)}
 
 

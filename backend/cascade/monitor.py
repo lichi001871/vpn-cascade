@@ -114,15 +114,27 @@ async def check_exit(s: Session, e: ExitNode) -> dict:
     if settings.dry_run or not e.host or not e.enabled:
         return {"status": e.status, "latency_ms": e.latency_ms, "detail": "проверка недоступна"}
     t0 = time.monotonic()
-    if exits.is_kernel(e.transport):
+    loop_client = None
+    if exits.is_router(e.transport):
+        from . import endpoints
+
+        loop_client = await endpoints.router_via_client(s, e)
+    if loop_client:
+        state, detail = "blocked", (
+            f"роутер подключился к входному узлу через VPN-подключение клиента «{loop_client}», то есть он сам клиент "
+            "этого узла и пускает весь свой трафик через него. Выход так не работает: на роутере его подключение и трафик "
+            "должны идти через провайдера (см. «Настройка роутера»)")
+    elif exits.is_kernel(e.transport):
         state, detail = await probe(PROBE_URL, local_address=exits.entry_src(e))
     else:
         state, detail = await probe(PROBE_URL, proxy=f"http://127.0.0.1:{check_proxy_port(e.id)}")
     new = "ok" if state == "ok" else "down"
     e.latency_ms = int((time.monotonic() - t0) * 1000) if new == "ok" else None
     old = e.status
-    if new != old:
+    if new != old or (loop_client and not (e.params or {}).get("router_loop")):
         log(s, "exit", f"Выход {e.name}: {old} → {new} ({detail})")
+    if exits.is_router(e.transport) and bool(loop_client) != bool((e.params or {}).get("router_loop")):
+        e.params = {**(e.params or {}), "router_loop": loop_client or None}
     e.status = new
     node = node_settings(s)
     is_default = node.get("default_exit") == e.id and node.get("default_exit_fallback", True)

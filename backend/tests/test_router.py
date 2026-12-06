@@ -72,3 +72,41 @@ def test_plain_wireguard_router_and_ports_unique(app_client):
     assert a["obfuscation"] is False and a["port"] != b["port"]
     assert "Jc" not in c.get(f"/api/exits/{a['id']}/router.conf").text
     assert c.get("/api/exits/999/router.conf").status_code == 404
+
+
+def test_router_connected_through_a_client_tunnel(app_client, monkeypatch):
+    """The router is itself a client of this entry: its exit link arrives from inside awg0."""
+    import asyncio
+    import dataclasses
+
+    from cascade import endpoints, monitor
+    from cascade.db import session_scope
+    from cascade.models import ExitNode
+
+    c = app_client
+    _node(c)
+    cl = c.post("/api/clients", json={"name": "home wifi"}).json()["client"]
+    e = c.post("/api/exits", json={"name": "rout", "transport": "router"}).json()
+    peer = {"ip": cl["ip"]}
+
+    async def current(iface):
+        return "PUB=", peer["ip"]
+
+    async def probe(*a, **k):
+        return "ok", "HTTP 204"
+
+    monkeypatch.setattr(endpoints, "current", current)
+    monkeypatch.setattr(monitor, "probe", probe)
+    monkeypatch.setattr(monitor, "settings", dataclasses.replace(monitor.settings, dry_run=False))
+    with session_scope() as s:
+        r = asyncio.run(monitor.check_exit(s, s.get(ExitNode, e["id"])))
+    assert r["status"] == "down" and "клиента «home wifi»" in r["detail"]
+    ex = next(x for x in c.get("/api/exits").json() if x["id"] == e["id"])
+    assert ex["router_loop"] == "home wifi"
+    assert "клиента «home wifi»" in " ".join(x["text"] for x in c.get("/api/events").json())
+
+    peer["ip"] = "37.188.9.57"  # fixed on the router: comes from the provider's address
+    with session_scope() as s:
+        r = asyncio.run(monitor.check_exit(s, s.get(ExitNode, e["id"])))
+    assert r["status"] == "ok"
+    assert next(x for x in c.get("/api/exits").json() if x["id"] == e["id"])["router_loop"] is None
