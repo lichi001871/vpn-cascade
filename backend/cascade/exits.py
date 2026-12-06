@@ -20,15 +20,16 @@ TRANSPORTS = {
     "hysteria2": "Hysteria2 (QUIC/UDP, для каналов с потерями)",
     "amneziawg": "AmneziaWG 3.1 (UDP, через ядро — самый быстрый)",
     "xray": "Готовый сервер Xray / V2Ray по ссылке (vless://, vmess://, trojan://, ss://, hysteria2://)",
+    "amneziawg_import": "Готовый сервер AmneziaWG / WireGuard по ключу vpn:// или конфигу",
 }
-# exits that are not installed by us: a ready server connected by its client link
-EXTERNAL_TRANSPORTS = {"xray"}
+# exits that are not installed by us: a ready server connected by its client link / config
+EXTERNAL_TRANSPORTS = {"xray", "amneziawg_import"}
 DEFAULT_PORTS = {"vless_reality": 443, "hysteria2": 8443}  # amneziawg: random, see default_port()
 TPROXY_BASE_PORT = 12000
 
 # AmneziaWG exits do not go through sing-box: each one is a kernel interface cx<N> on the entry node.
 # Traffic for the exit is marked in nftables and routed by its own table; a /30 per exit links both ends.
-KERNEL_TRANSPORTS = {"amneziawg"}
+KERNEL_TRANSPORTS = {"amneziawg", "amneziawg_import"}
 LINK_NET = ipaddress.ip_network("10.67.0.0/16")
 LINK_MTU = 1340  # inner 1280 from clients + AWG overhead and padding stays under 1500 outside
 MARK_BASE = 0x1000
@@ -43,6 +44,39 @@ def is_kernel(transport: str) -> bool:
 
 def is_external(transport: str) -> bool:
     return transport in EXTERNAL_TRANSPORTS
+
+
+class ExternalError(ValueError):
+    pass
+
+
+def external_params(transport: str, text: str) -> tuple[dict, str, int, str]:
+    """Ready server: client link/config -> (params, server host, server port, short description)."""
+    text = (text or "").strip()
+    if transport == "xray":
+        from . import xraylink
+
+        try:
+            ob, _ = xraylink.parse(text)
+        except xraylink.LinkError as e:
+            raise ExternalError(str(e)) from None
+        return {"link": text, "outbound": ob}, ob["server"], ob["server_port"], xraylink.summary(ob)
+    if transport == "amneziawg_import":
+        from . import awgimport
+
+        try:
+            r = awgimport.parse(text)
+        except awgimport.ImportError_ as e:
+            raise ExternalError(str(e)) from None
+        return ({"link": text, "import": {"conf": r["conf"], "address": r["address"]}, "summary": r["summary"]},
+                r["host"], r["port"], r["summary"])
+    raise ExternalError(f"неизвестный транспорт {transport}")
+
+
+def entry_src(e) -> str:
+    """Source address on the entry that routes into a kernel exit's table (for health checks)."""
+    imp = (e.params or {}).get("import")
+    return imp["address"] if imp else link_addrs(e.id)[2]
 
 
 def default_port(transport: str) -> int:
@@ -111,8 +145,8 @@ def gen_params(transport: str, sni: str = "") -> dict:
         e, x = awg.KeyPair.new(), awg.KeyPair.new()
         p.update(entry_private=e.private, entry_public=e.public, exit_private=x.private, exit_public=x.public,
                  psk=awg.gen_psk(), awg=awg.gen_params())
-    elif transport == "xray":
-        pass  # filled from the link: see xraylink.py
+    elif transport in EXTERNAL_TRANSPORTS:
+        pass  # filled from the link / config: see external_params()
     elif transport == "hysteria2":
         name = sni or "www.bing.com"
         cert, key = self_signed(name)
@@ -192,6 +226,12 @@ def exit_singbox_config(transport: str, port: int, p: dict) -> dict:
 
 def awg_entry_link(exit_id: int, host: str, port: int, p: dict) -> dict:
     """Entry side of an AmneziaWG exit: interface settings + `awg setconf` text (the entry initiates)."""
+    if p.get("import"):  # ready server: the entry is its client with the address the server gave
+        a = p["import"]["address"]
+        return {"id": exit_id, "iface": iface(exit_id), "address": f"{a}/32", "src": a,
+                "mtu": LINK_MTU, "table": table(exit_id), "mark": mark(exit_id),
+                "pref_mark": RULE_PREF_MARK + exit_id, "pref_src": RULE_PREF_SRC + exit_id,
+                "conf": p["import"]["conf"]}
     net, _, entry_ip = link_addrs(exit_id)
     conf = "\n".join([
         "[Interface]",

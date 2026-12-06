@@ -65,6 +65,8 @@ curl -fsSL https://github.com/lichi001871/vpn-cascade/releases/latest/download/i
 
 **Готовый сервер Xray.** Сервер, на котором уже работает Xray (3x-ui, Marzban, свой конфиг), подключается как выход по клиентской ссылке: «Добавить выход» → транспорт «Готовый сервер Xray / V2Ray по ссылке». На сервер ничего не ставится, входной узел ходит к нему через sing-box. Поддерживаются `vless://` (TCP, WebSocket, gRPC, HTTPUpgrade, HTTP/2; TLS или Reality; flow `xtls-rprx-vision`), `vmess://`, `trojan://`, `ss://` (без плагинов) и `hysteria2://`. XHTTP и VLESS encryption sing-box не умеет. Из командной строки: `echo 'vless://…' | python -m cascade.cli exit-add NAME --transport xray --json`.
 
+**Готовый сервер AmneziaWG / WireGuard.** Сервер, на котором AmneziaWG или WireGuard уже работает (поставлен приложением AmneziaVPN, wg-easy или вручную), подключается по клиентскому ключу: «Добавить выход» → «Готовый сервер AmneziaWG / WireGuard по ключу vpn:// или конфигу». Подходят ключ `vpn://` из AmneziaVPN («Поделиться») и текст файла `.conf` любой версии AmneziaWG или обычного WireGuard. Входной узел становится клиентом этого сервера (интерфейс `cxN` с выданным адресом, NAT в него), на сервер ничего не ставится. Для входного узла нужен отдельный ключ, не используемый на других устройствах; адрес клиента не должен попадать в подсеть клиентов входного узла. Из командной строки: `python -m cascade.cli exit-add NAME --transport amneziawg_import --json < client.conf`.
+
 Для AmneziaWG-выхода адреса туннеля берутся из `10.67.0.0/16`, по `/30` на выход. Вход (`10.67.x.2`) сам устанавливает соединение, выход (`10.67.x.1`) делает NAT в интернет. Описание интерфейсов панель пишет в `/etc/cascade/links.json`, применяет их скрипт `cascade-links`.
 
 ### Сборка пакета

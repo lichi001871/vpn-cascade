@@ -64,7 +64,17 @@
           <option v-for="(v, k) in transports" :key="k" :value="k">{{ v }}</option>
         </select>
       </label>
-      <template v-if="form.transport === 'xray'">
+      <template v-if="form.transport === 'amneziawg_import'">
+        <p class="muted small">Сервер, на котором уже работает AmneziaWG или WireGuard (поставленный приложением AmneziaVPN, wg-easy, вручную…), подключается как выход: входной узел становится его клиентом. На сервер ничего не устанавливается.
+          Выдайте на сервере отдельный ключ для входного узла (в AmneziaVPN: «Поделиться» → ключ vpn:// или файл конфигурации) и не используйте его на других устройствах.</p>
+        <label class="f"><span>Ключ vpn:// или содержимое файла .conf</span>
+          <textarea v-model="form.link" rows="8" style="width: 100%; font-family: monospace; font-size: 12px" placeholder="vpn://…&#10;или&#10;[Interface]&#10;PrivateKey = …&#10;Address = 10.8.1.5/32&#10;…&#10;[Peer]&#10;PublicKey = …&#10;Endpoint = сервер:порт"></textarea></label>
+        <div class="row">
+          <button class="primary" :disabled="busy" @click="create">Подключить</button>
+          <button @click="form = null">Отмена</button>
+        </div>
+      </template>
+      <template v-else-if="form.transport === 'xray'">
         <p class="muted small">Сервер с уже установленным Xray (3x-ui, Marzban, свой конфиг) подключается по клиентской ссылке, на него ничего не устанавливается.
           Подходят VLESS (TCP, WebSocket, gRPC, HTTPUpgrade; TLS или Reality), VMess, Trojan, Shadowsocks и Hysteria2. XHTTP не поддерживается: на входном узле работает sing-box.</p>
         <label class="f"><span>Ссылка на подключение</span>
@@ -113,8 +123,8 @@
     <div class="modal">
       <h2>Выход «{{ settingsFor.name }}»</h2>
       <label class="f"><span>Имя</span><input v-model="settingsForm.name" /></label>
-      <label v-if="settingsFor.external" class="f"><span>Ссылка на подключение к серверу Xray</span>
-        <textarea v-model="settingsForm.link" rows="3" style="width: 100%; font-family: monospace; font-size: 12px"></textarea></label>
+      <label v-if="settingsFor.external" class="f"><span>{{ settingsFor.transport === 'xray' ? 'Ссылка на подключение к серверу Xray' : 'Ключ vpn:// или конфигурация клиента' }}</span>
+        <textarea v-model="settingsForm.link" :rows="settingsFor.transport === 'xray' ? 3 : 8" style="width: 100%; font-family: monospace; font-size: 12px"></textarea></label>
 
       <label class="check"><input type="checkbox" v-model="settingsForm.default_route" /> <b>Весь трафик через этот выход</b></label>
       <p class="muted small">Всё, что не попало в правила, пойдёт через этот выход, а не напрямую с входного узла. Правила «напрямую» и «блокировать» продолжают работать. Такая опция может стоять только у одного выхода: у остальных она снимется.</p>
@@ -174,7 +184,7 @@
 import { defineComponent, h, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { api, fmtDate, notify } from '../api'
 
-const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1', xray: 'Готовый Xray' }
+const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1', xray: 'Готовый Xray', amneziawg_import: 'Готовый AmneziaWG' }
 
 // SSH connection fields, shared by "new exit" and "install existing"
 const SshFields = defineComponent({
@@ -256,14 +266,14 @@ function openSsh(e) {
 }
 async function create() {
   if (!form.value.name.trim()) return notify('Укажите имя', 'err')
-  const xray = form.value.transport === 'xray'
-  if (xray && !form.value.link.trim()) return notify('Вставьте ссылку на подключение', 'err')
+  const xray = ['xray', 'amneziawg_import'].includes(form.value.transport)
+  if (xray && !form.value.link.trim()) return notify('Вставьте ссылку, ключ или конфигурацию', 'err')
   if (!xray && form.value.mode === 'ssh' && !sshValid()) return
   busy.value = true
   try {
     const { mode, ...body } = form.value
     if (xray) {
-      const e = await api('exits', { method: 'POST', body: { name: body.name, transport: 'xray', link: body.link } })
+      const e = await api('exits', { method: 'POST', body: { name: body.name, transport: body.transport, link: body.link } })
       form.value = null
       notify(`Подключено: ${e.summary}, ${e.host}:${e.port}. Состояние появится после проверки`)
       await load()

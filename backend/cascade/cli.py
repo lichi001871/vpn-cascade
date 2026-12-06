@@ -6,7 +6,8 @@ Secrets are read from stdin (--password-stdin), never from arguments.
   python -m cascade.cli init --public-host 1.2.3.4 --wan-iface eth0 [--awg-port 51820] [--login admin] [--password-stdin]
   python -m cascade.cli apply
   python -m cascade.cli client-add NAME            -> prints vpn:// link and .conf
-  python -m cascade.cli exit-add NAME [--transport vless_reality|hysteria2|amneziawg|xray] [--port N] [--sni HOST]  (xray: link on stdin)
+  python -m cascade.cli exit-add NAME [--transport vless_reality|hysteria2|amneziawg|xray|amneziawg_import] [--port N] [--sni HOST]
+      (xray, amneziawg_import: ready server, link / key / config on stdin)
   python -m cascade.cli serve
 """
 from __future__ import annotations
@@ -93,26 +94,27 @@ def cmd_exit_add(args) -> int:
     from .models import ExitNode
 
     init_engine()
-    if args.transport == "xray":
-        # ready Xray server: the link is read from stdin (it carries the server's secret)
+    if exits.is_external(args.transport):
+        # ready server: Xray link or AmneziaWG/WireGuard key/config is read from stdin (it carries secrets)
         import sys
 
-        from . import xraylink
-        from .api import now
+        from fastapi import HTTPException
+
+        from .api import _external, now
         from .apply import apply
 
-        try:
-            ob, _ = xraylink.parse(sys.stdin.readline())
-        except xraylink.LinkError as err:
-            _out(args, {"ok": False, "error": str(err)}, f"Ссылка: {err}")
-            return 2
         with session_scope() as s:
-            e = ExitNode(name=args.name, transport="xray", host=ob["server"], port=ob["server_port"],
-                         params={"outbound": ob}, joined_at=now(), status="pending")
+            try:
+                params, host, port, summary = _external(s, args.transport, sys.stdin.read())
+            except HTTPException as err:
+                _out(args, {"ok": False, "error": err.detail}, err.detail)
+                return 2
+            e = ExitNode(name=args.name, transport=args.transport, host=host, port=port, params=params,
+                         joined_at=now(), status="pending")
             s.add(e)
             s.flush()
             res = apply(s, f"выход {e.name}")
-            data = {"ok": res.ok, "errors": res.errors, "id": e.id, "summary": xraylink.summary(ob)}
+            data = {"ok": res.ok, "errors": res.errors, "id": e.id, "summary": summary}
         _out(args, data, f"Выход {data['id']}: {data['summary']}")
         return 0 if data["ok"] else 1
     with session_scope() as s:
@@ -124,6 +126,12 @@ def cmd_exit_add(args) -> int:
         data = {"ok": True, "id": e.id, "join_command": cmd}
     _out(args, data, cmd)
     return 0
+
+
+def exits_transports():
+    from .exits import TRANSPORTS
+
+    return TRANSPORTS
 
 
 def cmd_list(args) -> int:
@@ -180,8 +188,8 @@ def main(argv: list[str] | None = None) -> int:
 
     e = sub.add_parser("exit-add")
     e.add_argument("name")
-    e.add_argument("--transport", default="vless_reality", choices=["vless_reality", "hysteria2", "amneziawg", "xray"],
-                   help="xray: ready server, its client link is read from stdin")
+    e.add_argument("--transport", default="vless_reality", choices=list(exits_transports()),
+                   help="xray / amneziawg_import: ready server, its link / vpn:// key / config is read from stdin")
     e.add_argument("--port", type=int)
     e.add_argument("--sni")
     e.set_defaults(fn=cmd_exit_add)

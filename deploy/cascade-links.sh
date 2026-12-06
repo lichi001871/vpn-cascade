@@ -36,7 +36,12 @@ for i in $(seq 0 $((n - 1))); do
   ifc=$(g iface)
   ip link show dev "$ifc" >/dev/null 2>&1 || ip link add dev "$ifc" type amneziawg
   awg setconf "$ifc" <(g conf)
-  ip address replace "$(g address)" dev "$ifc"
+  # the address may change (a ready server's key replaced): drop any other address first
+  addr=$(g address)
+  ip -4 -o address show dev "$ifc" | awk '{print $4}' | grep -vxF "$addr" | while read -r old; do
+    ip address del "$old" dev "$ifc"
+  done
+  ip address replace "$addr" dev "$ifc"
   ip link set dev "$ifc" mtu "$(g mtu)" up
   sysctl -qw "net.ipv4.conf.$ifc.rp_filter=2"
   ip -4 route replace default dev "$ifc" table "$(g table)"

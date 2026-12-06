@@ -115,7 +115,7 @@ async def check_exit(s: Session, e: ExitNode) -> dict:
         return {"status": e.status, "latency_ms": e.latency_ms, "detail": "проверка недоступна"}
     t0 = time.monotonic()
     if exits.is_kernel(e.transport):
-        state, detail = await probe(PROBE_URL, local_address=exits.link_addrs(e.id)[2])
+        state, detail = await probe(PROBE_URL, local_address=exits.entry_src(e))
     else:
         state, detail = await probe(PROBE_URL, proxy=f"http://127.0.0.1:{check_proxy_port(e.id)}")
     new = "ok" if state == "ok" else "down"

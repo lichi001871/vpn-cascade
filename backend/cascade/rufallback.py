@@ -73,7 +73,7 @@ async def via_exit_ok(e, ip: str, port: int) -> bool:
     from .render import check_proxy_port
 
     if exits.is_kernel(e.transport):
-        return await tcp_ok(ip, port, local=exits.link_addrs(e.id)[2])
+        return await tcp_ok(ip, port, local=exits.entry_src(e))
     return await proxy_ok(check_proxy_port(e.id), ip, port)
 
 
