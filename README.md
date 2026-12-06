@@ -63,6 +63,8 @@ curl -fsSL https://github.com/lichi001871/vpn-cascade/releases/latest/download/i
 | **VLESS + Reality** | sing-box, TCP, маскировка под TLS чужого сайта. | Если UDP между серверами режется. |
 | **Hysteria2** | sing-box, QUIC/UDP. | Для каналов с потерями. |
 
+**Готовый сервер Xray.** Сервер, на котором уже работает Xray (3x-ui, Marzban, свой конфиг), подключается как выход по клиентской ссылке: «Добавить выход» → транспорт «Готовый сервер Xray / V2Ray по ссылке». На сервер ничего не ставится, входной узел ходит к нему через sing-box. Поддерживаются `vless://` (TCP, WebSocket, gRPC, HTTPUpgrade, HTTP/2; TLS или Reality; flow `xtls-rprx-vision`), `vmess://`, `trojan://`, `ss://` (без плагинов) и `hysteria2://`. XHTTP и VLESS encryption sing-box не умеет. Из командной строки: `echo 'vless://…' | python -m cascade.cli exit-add NAME --transport xray --json`.
+
 Для AmneziaWG-выхода адреса туннеля берутся из `10.67.0.0/16`, по `/30` на выход. Вход (`10.67.x.2`) сам устанавливает соединение, выход (`10.67.x.1`) делает NAT в интернет. Описание интерфейсов панель пишет в `/etc/cascade/links.json`, применяет их скрипт `cascade-links`.
 
 ### Сборка пакета

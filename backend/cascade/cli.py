@@ -6,7 +6,7 @@ Secrets are read from stdin (--password-stdin), never from arguments.
   python -m cascade.cli init --public-host 1.2.3.4 --wan-iface eth0 [--awg-port 51820] [--login admin] [--password-stdin]
   python -m cascade.cli apply
   python -m cascade.cli client-add NAME            -> prints vpn:// link and .conf
-  python -m cascade.cli exit-add NAME [--transport vless_reality|hysteria2|amneziawg] [--port N] [--sni HOST]
+  python -m cascade.cli exit-add NAME [--transport vless_reality|hysteria2|amneziawg|xray] [--port N] [--sni HOST]  (xray: link on stdin)
   python -m cascade.cli serve
 """
 from __future__ import annotations
@@ -93,6 +93,28 @@ def cmd_exit_add(args) -> int:
     from .models import ExitNode
 
     init_engine()
+    if args.transport == "xray":
+        # ready Xray server: the link is read from stdin (it carries the server's secret)
+        import sys
+
+        from . import xraylink
+        from .api import now
+        from .apply import apply
+
+        try:
+            ob, _ = xraylink.parse(sys.stdin.readline())
+        except xraylink.LinkError as err:
+            _out(args, {"ok": False, "error": str(err)}, f"Ссылка: {err}")
+            return 2
+        with session_scope() as s:
+            e = ExitNode(name=args.name, transport="xray", host=ob["server"], port=ob["server_port"],
+                         params={"outbound": ob}, joined_at=now(), status="pending")
+            s.add(e)
+            s.flush()
+            res = apply(s, f"выход {e.name}")
+            data = {"ok": res.ok, "errors": res.errors, "id": e.id, "summary": xraylink.summary(ob)}
+        _out(args, data, f"Выход {data['id']}: {data['summary']}")
+        return 0 if data["ok"] else 1
     with session_scope() as s:
         e = ExitNode(name=args.name, transport=args.transport, port=args.port or exits.default_port(args.transport),
                      params=exits.gen_params(args.transport, args.sni or ""), join_token=secrets.token_urlsafe(24))
@@ -158,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
 
     e = sub.add_parser("exit-add")
     e.add_argument("name")
-    e.add_argument("--transport", default="vless_reality", choices=["vless_reality", "hysteria2", "amneziawg"])
+    e.add_argument("--transport", default="vless_reality", choices=["vless_reality", "hysteria2", "amneziawg", "xray"],
+                   help="xray: ready server, its client link is read from stdin")
     e.add_argument("--port", type=int)
     e.add_argument("--sni")
     e.set_defaults(fn=cmd_exit_add)

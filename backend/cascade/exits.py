@@ -19,7 +19,10 @@ TRANSPORTS = {
     "vless_reality": "VLESS + Reality (TCP, маскировка под TLS чужого сайта)",
     "hysteria2": "Hysteria2 (QUIC/UDP, для каналов с потерями)",
     "amneziawg": "AmneziaWG 3.1 (UDP, через ядро — самый быстрый)",
+    "xray": "Готовый сервер Xray / V2Ray по ссылке (vless://, vmess://, trojan://, ss://, hysteria2://)",
 }
+# exits that are not installed by us: a ready server connected by its client link
+EXTERNAL_TRANSPORTS = {"xray"}
 DEFAULT_PORTS = {"vless_reality": 443, "hysteria2": 8443}  # amneziawg: random, see default_port()
 TPROXY_BASE_PORT = 12000
 
@@ -38,10 +41,14 @@ def is_kernel(transport: str) -> bool:
     return transport in KERNEL_TRANSPORTS
 
 
+def is_external(transport: str) -> bool:
+    return transport in EXTERNAL_TRANSPORTS
+
+
 def default_port(transport: str) -> int:
     if transport == "amneziawg":
         return secrets.SystemRandom().randint(20000, 60000)
-    return DEFAULT_PORTS[transport]
+    return DEFAULT_PORTS.get(transport, 443)
 
 
 def iface(exit_id: int) -> str:
@@ -104,6 +111,8 @@ def gen_params(transport: str, sni: str = "") -> dict:
         e, x = awg.KeyPair.new(), awg.KeyPair.new()
         p.update(entry_private=e.private, entry_public=e.public, exit_private=x.private, exit_public=x.public,
                  psk=awg.gen_psk(), awg=awg.gen_params())
+    elif transport == "xray":
+        pass  # filled from the link: see xraylink.py
     elif transport == "hysteria2":
         name = sni or "www.bing.com"
         cert, key = self_signed(name)
@@ -124,6 +133,8 @@ def tproxy_port(exit_id: int) -> int:
 
 def entry_outbound(exit_id: int, transport: str, host: str, port: int, p: dict) -> dict:
     """Outbound on the entry node towards an exit."""
+    if transport == "xray":
+        return {**p["outbound"], "tag": tag(exit_id)}
     if transport == "vless_reality":
         return {
             "type": "vless", "tag": tag(exit_id), "server": host, "server_port": port,

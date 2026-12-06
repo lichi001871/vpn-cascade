@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import awg, exits, lists, monitor, remote, rufallback
+from . import awg, exits, lists, monitor, remote, rufallback, xraylink
 from .apply import apply, preview
 from .auth import COOKIE, SESSION_TTL, ensure_api_token, login, require_admin, set_admin
 from .config import settings
@@ -302,20 +302,32 @@ def _exit_base(s: Session, e: ExitNode) -> dict:
     return {"id": e.id, "name": e.name, "host": e.host, "transport": e.transport, "port": e.port,
             "sni": e.params.get("sni", ""), "enabled": e.enabled, "status": e.status, "latency_ms": e.latency_ms,
             "joined_at": e.joined_at, "last_seen": e.last_seen, "installing": remote.running(e.id),
-            "join_command": join_command(s, e) if e.join_token else None}
+            "join_command": join_command(s, e) if e.join_token else None,
+            "external": exits.is_external(e.transport),
+            "link": e.params.get("link", "") if exits.is_external(e.transport) else "",
+            "summary": xraylink.summary(e.params["outbound"]) if e.params.get("outbound") else ""}
 
 
 class ExitIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    transport: Literal["vless_reality", "hysteria2", "amneziawg"] = "vless_reality"
+    transport: Literal["vless_reality", "hysteria2", "amneziawg", "xray"] = "vless_reality"
     port: int | None = Field(default=None, ge=1, le=65535)
     sni: str = ""
+    link: str = Field(default="", max_length=8000)  # transport "xray": client link of the ready server
+
+
+def _from_link(link: str) -> tuple[dict, str]:
+    try:
+        return xraylink.parse(link)
+    except xraylink.LinkError as err:
+        raise HTTPException(400, f"Ссылка: {err}") from None
 
 
 class ExitPatch(BaseModel):
     name: str | None = None
     enabled: bool | None = None
     host: str | None = None
+    link: str | None = Field(default=None, max_length=8000)  # transport "xray": new client link
     default_route: bool | None = None  # all traffic no rule matched goes through this exit
     default_fallback: bool | None = None  # node-wide: go direct while the default exit is down
     always_nets: str | None = None  # IPv4 networks, one per line, always through this exit
@@ -355,6 +367,16 @@ def list_exits(s: Session = Depends(get_session)):
 def create_exit(body: ExitIn, s: Session = Depends(get_session)):
     if not node_settings(s)["public_host"]:
         raise HTTPException(400, "Сначала задайте публичный адрес входного узла в настройках")
+    if body.transport == "xray":
+        # a ready server: nothing to install, it is connected right away by its client link
+        ob, _ = _from_link(body.link)
+        e = ExitNode(name=body.name, transport="xray", port=ob["server_port"], host=ob["server"],
+                     params={"link": body.link.strip(), "outbound": ob}, join_token=None, joined_at=now(),
+                     status="pending")
+        s.add(e)
+        s.flush()
+        log(s, "exit", f"Подключён готовый сервер {e.name} ({xraylink.summary(ob)}, {e.host}:{e.port})")
+        return {**exit_out(s, e), "apply": _auto_apply(s, f"выход {e.name}")}
     e = ExitNode(name=body.name, transport=body.transport, port=body.port or exits.default_port(body.transport),
                  params=exits.gen_params(body.transport, body.sni), join_token=secrets.token_urlsafe(24))
     s.add(e)
@@ -379,6 +401,11 @@ def patch_exit(eid: int, body: ExitPatch, s: Session = Depends(get_session)):
         e.host = body.host.strip()
     if body.enabled is not None:
         e.enabled = body.enabled
+    if body.link is not None and exits.is_external(e.transport) and body.link.strip() != e.params.get("link"):
+        ob, _ = _from_link(body.link)
+        e.params = {**(e.params or {}), "link": body.link.strip(), "outbound": ob}
+        e.host, e.port, e.status = ob["server"], ob["server_port"], "pending"
+        log(s, "exit", f"Выход {e.name}: новая ссылка ({xraylink.summary(ob)}, {e.host}:{e.port})")
     if body.always_nets is not None:
         nets = parse_nets(body.always_nets)
         e.params = {**(e.params or {}), "always_nets": nets}
@@ -424,6 +451,8 @@ def ru_via_clear(ip: str | None = None, s: Session = Depends(get_session)):
 def rejoin_exit(eid: int, s: Session = Depends(get_session)):
     """New join token (to reinstall the exit on the same or another VPS)."""
     e = _exit(s, eid)
+    if exits.is_external(e.transport):
+        raise HTTPException(400, "Это готовый сервер Xray: на него ничего не устанавливается, при смене сервера поменяйте ссылку")
     e.join_token = secrets.token_urlsafe(24)
     return exit_out(s, e)
 
@@ -461,6 +490,8 @@ class InstallIn(BaseModel):
 async def install_exit(eid: int, body: InstallIn, s: Session = Depends(get_session)):
     """Install the exit over SSH. Credentials live only in memory while the job runs."""
     e = _exit(s, eid)
+    if exits.is_external(e.transport):
+        raise HTTPException(400, "Это готовый сервер Xray: на него ничего не устанавливается, при смене сервера поменяйте ссылку")
     if remote.running(eid):
         raise HTTPException(409, "Установка уже идёт")
     if not body.password and not body.private_key.strip():

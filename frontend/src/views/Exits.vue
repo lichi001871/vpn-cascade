@@ -12,7 +12,7 @@
           <div v-if="e.always_nets" class="muted small" :title="e.always_nets">всегда через него: {{ e.always_nets.trim().split(/\s+/).length }} подсет.</div>
         </td>
         <td><code v-if="e.host">{{ e.host }}:{{ e.port }}</code><span v-else class="muted">не подключён</span></td>
-        <td>{{ NAMES[e.transport] || e.transport }}<div class="muted small">{{ e.sni }}</div></td>
+        <td>{{ NAMES[e.transport] || e.transport }}<div class="muted small">{{ e.summary || e.sni }}</div></td>
         <td>
           <span v-if="e.installing" class="badge warn">устанавливается</span>
           <span v-else-if="!e.enabled" class="badge">выключен</span>
@@ -24,7 +24,7 @@
         <td class="muted small">{{ fmtDate(e.last_seen) }}</td>
         <td class="row" style="justify-content: flex-end">
           <button v-if="e.installing" @click="showJob(e)">Ход установки</button>
-          <button v-else @click="openSsh(e)" :title="e.host ? 'Переустановить на этом или другом сервере' : 'Подключиться к серверу по SSH и установить'">
+          <button v-else-if="!e.external" @click="openSsh(e)" :title="e.host ? 'Переустановить на этом или другом сервере' : 'Подключиться к серверу по SSH и установить'">
             {{ e.host ? 'Переустановить' : 'Установить по SSH' }}
           </button>
           <button v-if="e.join_command" @click="joinFor = e">Команда вручную</button>
@@ -64,6 +64,17 @@
           <option v-for="(v, k) in transports" :key="k" :value="k">{{ v }}</option>
         </select>
       </label>
+      <template v-if="form.transport === 'xray'">
+        <p class="muted small">Сервер с уже установленным Xray (3x-ui, Marzban, свой конфиг) подключается по клиентской ссылке, на него ничего не устанавливается.
+          Подходят VLESS (TCP, WebSocket, gRPC, HTTPUpgrade; TLS или Reality), VMess, Trojan, Shadowsocks и Hysteria2. XHTTP не поддерживается: на входном узле работает sing-box.</p>
+        <label class="f"><span>Ссылка на подключение</span>
+          <textarea v-model="form.link" rows="4" style="width: 100%; font-family: monospace; font-size: 12px" placeholder="vless://…@сервер:443?type=tcp&security=reality&pbk=…"></textarea></label>
+        <div class="row">
+          <button class="primary" :disabled="busy" @click="create">Подключить</button>
+          <button @click="form = null">Отмена</button>
+        </div>
+      </template>
+      <template v-else>
       <p v-if="form.transport === 'amneziawg'" class="muted small">Тот же протокол, что у клиентов: свои ключи и параметры маскировки для каждого выхода. Трафик идёт через ядро, без sing-box, поэтому это самый быстрый вариант. На выходе нужен KVM, на OpenVZ/LXC модуль ядра не загрузится.</p>
       <label class="f"><span>Порт на выходе (пусто — по умолчанию: 443 для VLESS, 8443 для Hysteria2, случайный для AmneziaWG)</span><input v-model.number="form.port" type="number" /></label>
       <label v-if="form.transport !== 'amneziawg'" class="f"><span>SNI (сайт для маскировки; пусто — по умолчанию)</span><input v-model="form.sni" placeholder="www.microsoft.com" /></label>
@@ -80,6 +91,7 @@
         <button class="primary" :disabled="busy" @click="create">{{ form.mode === 'ssh' ? 'Создать и установить' : 'Создать' }}</button>
         <button @click="form = null">Отмена</button>
       </div>
+      </template>
     </div>
   </div>
 
@@ -101,6 +113,8 @@
     <div class="modal">
       <h2>Выход «{{ settingsFor.name }}»</h2>
       <label class="f"><span>Имя</span><input v-model="settingsForm.name" /></label>
+      <label v-if="settingsFor.external" class="f"><span>Ссылка на подключение к серверу Xray</span>
+        <textarea v-model="settingsForm.link" rows="3" style="width: 100%; font-family: monospace; font-size: 12px"></textarea></label>
 
       <label class="check"><input type="checkbox" v-model="settingsForm.default_route" /> <b>Весь трафик через этот выход</b></label>
       <p class="muted small">Всё, что не попало в правила, пойдёт через этот выход, а не напрямую с входного узла. Правила «напрямую» и «блокировать» продолжают работать. Такая опция может стоять только у одного выхода: у остальных она снимется.</p>
@@ -160,7 +174,7 @@
 import { defineComponent, h, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { api, fmtDate, notify } from '../api'
 
-const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1' }
+const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1', xray: 'Готовый Xray' }
 
 // SSH connection fields, shared by "new exit" and "install existing"
 const SshFields = defineComponent({
@@ -233,7 +247,7 @@ async function load() {
 }
 function openNew() {
   ssh.value = blankSsh()
-  form.value = { name: '', transport: 'amneziawg', port: null, sni: '', mode: 'ssh' }
+  form.value = { name: '', transport: 'amneziawg', port: null, sni: '', mode: 'ssh', link: '' }
 }
 function openSsh(e) {
   const keep = ssh.value
@@ -242,10 +256,20 @@ function openSsh(e) {
 }
 async function create() {
   if (!form.value.name.trim()) return notify('Укажите имя', 'err')
-  if (form.value.mode === 'ssh' && !sshValid()) return
+  const xray = form.value.transport === 'xray'
+  if (xray && !form.value.link.trim()) return notify('Вставьте ссылку на подключение', 'err')
+  if (!xray && form.value.mode === 'ssh' && !sshValid()) return
   busy.value = true
   try {
     const { mode, ...body } = form.value
+    if (xray) {
+      const e = await api('exits', { method: 'POST', body: { name: body.name, transport: 'xray', link: body.link } })
+      form.value = null
+      notify(`Подключено: ${e.summary}, ${e.host}:${e.port}. Состояние появится после проверки`)
+      await load()
+      return
+    }
+    delete body.link
     if (!body.port) delete body.port
     if (body.transport === 'amneziawg') delete body.sni
     const e = await api('exits', { method: 'POST', body })
@@ -315,7 +339,7 @@ async function clearRuVia(ip) {
 }
 function openSettings(e) {
   settingsForm.value = { name: e.name, default_route: e.default_route, default_fallback: e.default_fallback,
-    always_nets: e.always_nets, ru_fallback: e.ru_fallback }
+    always_nets: e.always_nets, ru_fallback: e.ru_fallback, ...(e.external ? { link: e.link } : {}) }
   settingsFor.value = e
 }
 async function saveSettings() {
