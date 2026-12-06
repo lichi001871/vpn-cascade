@@ -19,12 +19,16 @@ from sqlalchemy.orm import Session
 
 from . import awg, exits
 from .models import Client, ExitNode, Rule
-from .state import node_settings, peer_of, server_side
+from .state import kv_get, node_settings, peer_of, server_side
 
 TABLE = "cascade"
 TPROXY_MARK = "0x1"
 LOCAL_NETS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
               "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4"]
+# «Russian sites always direct»: these top-level domains (рф, москва, дети, рус in punycode)
+# and the Russian IP ranges downloaded by lists.refresh_ru, stored in KV under RU_KV
+RU_TLDS = ["ru", "su", "xn--p1ai", "xn--80adxhks", "xn--d1acj3b", "xn--p1acf", "moscow", "tatar"]
+RU_KV = "ru_nets"
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9-]{1,63}$")
 
 
@@ -75,6 +79,8 @@ class Compiled:
     always: list[tuple[str, list[str]]] = field(default_factory=list)
     # target name for everything no rule matched (None = direct)
     default: str | None = None
+    # Russian IP ranges that go direct (None = option off)
+    ru_nets: list[str] | None = None
 
     def ordered(self) -> list[Target]:
         return sorted(self.targets.values(), key=lambda t: (t.priority, t.name))
@@ -142,7 +148,10 @@ def compile_rules(s: Session) -> Compiled:
             warnings.append(f"Выход «{e.name}» недоступен: остальной трафик временно идёт напрямую")
         else:
             default = ensure(e)
-    return Compiled(targets, warnings, always, default)
+    ru = None
+    if node.get("ru_direct", True):
+        ru = list((kv_get(s, RU_KV) or {}).get("nets") or [])
+    return Compiled(targets, warnings, always, default, ru)
 
 
 # ------------------------------------------------------------------ nftables
@@ -167,6 +176,9 @@ def nft_conf(s: Session, comp: Compiled) -> str:
         out.append(_set(f"n_{t.name}", sorted(t.nets, key=lambda n: ipaddress.ip_network(n)), True))
     for name, nets in comp.always:
         out.append(_set(f"a_{name}", sorted(set(nets), key=lambda n: ipaddress.ip_network(n)), True))
+    if comp.ru_nets is not None:
+        out.append(_set("d_ru", [], False))
+        out.append(_set("n_ru", sorted(set(comp.ru_nets), key=lambda n: ipaddress.ip_network(n)), True))
 
     pre = ['\tchain pre {', '\t\ttype filter hook prerouting priority mangle; policy accept;',
            '\t\tiifname != "awg0" return',
@@ -174,7 +186,8 @@ def nft_conf(s: Session, comp: Compiled) -> str:
            f'\t\tmeta l4proto {{ tcp, udp }} socket transparent 1 meta mark set {TPROXY_MARK} accept']
     chains = []
     actions: dict[str, str] = {}
-    rule_lines: list[str] = []
+    dom_lines: list[str] = []
+    net_lines: list[str] = []
     for t in comp.ordered():
         if t.name == "dir":
             action = "return"
@@ -194,11 +207,19 @@ def nft_conf(s: Session, comp: Compiled) -> str:
                      f"\t\tmeta l4proto udp tproxy ip to 127.0.0.1:{port} meta mark set {TPROXY_MARK} accept"]
             chains.append(f"\tchain to_{t.name} {{\n" + "\n".join(body) + "\n\t}\n")
         actions[t.name] = action
-        rule_lines.append(f"\t\tip daddr @d_{t.name} {action}")
-        rule_lines.append(f"\t\tip daddr @n_{t.name} {action}")
+        dom_lines.append(f"\t\tip daddr @d_{t.name} {action}")
+        net_lines.append(f"\t\tip daddr @n_{t.name} {action}")
     # order: subnets pinned to an exit, then rules by priority, then the default exit for the rest
     pre += [f"\t\tip daddr @a_{name} {actions[name]}" for name, _ in comp.always]
-    pre += rule_lines
+    if comp.ru_nets is None:
+        pre += [x for pair in zip(dom_lines, net_lines) for x in pair]
+    else:
+        # domains named in rules win (YouTube cached inside a Russian ISP still goes to its exit);
+        # then Russian domains and addresses go direct, so broad subnet lists can't take them abroad
+        pre += dom_lines
+        pre += [x for x in net_lines if "@n_blk " in x]
+        pre += ["\t\tip daddr @d_ru return", "\t\tip daddr @n_ru return"]
+        pre += [x for x in net_lines if "@n_blk " not in x]
     if comp.default:
         pre.append(f"\t\t{actions[comp.default]}")
     pre.append("\t}\n")
@@ -235,6 +256,9 @@ def dnsmasq_conf(s: Session, comp: Compiled) -> str:
                 lines.append(f"address=/{chunk}/#")
             else:
                 lines.append(f"nftset=/{chunk}/4#inet#{TABLE}#d_{t.name}")
+    if comp.ru_nets is not None:
+        # dnsmasq picks the longest match, so a .ru domain named in a rule still goes to that rule's set
+        lines.append(f"nftset=/{'/'.join(RU_TLDS)}/4#inet#{TABLE}#d_ru")
     return "\n".join(lines) + "\n"
 
 

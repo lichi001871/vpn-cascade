@@ -14,6 +14,10 @@
     <label class="f"><span>Адрес install.sh (для команды установки выходов)</span><input v-model="node.install_url" placeholder="https://…/install.sh" /></label>
     <label class="row" style="margin-bottom: 12px"><input v-model="node.block_quic_via_exits" type="checkbox" />
       Блокировать QUIC (UDP 443) для трафика через выходы — браузер перейдёт на TCP</label>
+    <label class="row" style="margin-bottom: 4px"><input v-model="node.ru_direct" type="checkbox" />
+      Российские сайты всегда напрямую</label>
+    <p class="muted small" style="margin: 0 0 12px 24px">Домены .ru, .рф, .su и российские IP-адреса идут с входного узла, даже если попали в широкий список подсетей
+      или включён «Весь трафик через этот выход». Домены, явно указанные в правилах, и подсети «всегда через выход» по-прежнему уходят в свой выход.</p>
     <button class="primary" @click="saveNode">Сохранить</button>
   </div>
 

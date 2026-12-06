@@ -15,8 +15,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import Rule
-from .render import parse_entries
-from .state import kv_get, kv_set, log
+from .render import RU_KV, parse_entries
+from .state import kv_get, kv_set, log, node_settings
 
 MAX_BYTES = 20 * 1024 * 1024
 REFRESH_EVERY = timedelta(hours=12)
@@ -108,9 +108,53 @@ async def refresh_rule(s: Session, r: Rule) -> bool:
     return changed
 
 
+# Russian IPv4 ranges (by RIR registration), for the «Russian sites always direct» option.
+# The first source that answers wins.
+RU_SOURCES = [
+    "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt",
+    "https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone",
+]
+RU_MIN_NETS = 1000  # a real list has ~9000 prefixes; anything far smaller is a broken download
+
+
+def ru_nets(s: Session) -> list[str]:
+    return (kv_get(s, RU_KV) or {}).get("nets") or []
+
+
+async def refresh_ru(s: Session, force: bool = False) -> bool:
+    """Download Russian IPv4 ranges every 12 hours. On failure the previous list stays."""
+    cached = kv_get(s, RU_KV) or {}
+    if not force and cached.get("nets") and time.time() - cached.get("at", 0) < REFRESH_EVERY.total_seconds():
+        return False
+    errors = []
+    for url in RU_SOURCES:
+        try:
+            _, nets = parse_entries(await fetch(url))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{url}: {e}")
+            continue
+        if len(nets) < RU_MIN_NETS:
+            errors.append(f"{url}: только {len(nets)} подсетей")
+            continue
+        nets = sorted(set(nets))
+        changed = nets != cached.get("nets")
+        kv_set(s, RU_KV, {"at": time.time(), "nets": nets, "source": url})
+        if changed:
+            log(s, "list", f"Российские адреса обновлены: {len(nets)} подсетей")
+        return changed
+    if cached.get("nets"):
+        # remember the attempt so a dead source is not hammered every 10 minutes
+        kv_set(s, RU_KV, {**cached, "at": time.time() - REFRESH_EVERY.total_seconds() + 3600})
+    log(s, "list", "Российские адреса не скачаны (" + "; ".join(errors) + ")"
+        + (" — оставлена прошлая версия" if cached.get("nets") else " — пока работают только домены .ru/.рф/.su"))
+    return False
+
+
 async def refresh_due(s: Session) -> bool:
     now = datetime.now(timezone.utc)
     changed = False
+    if node_settings(s).get("ru_direct", True):
+        changed |= await refresh_ru(s)
     for r in s.scalars(select(Rule).where(Rule.kind == "list", Rule.enabled.is_(True))).all():
         upd = r.list_updated
         if upd is not None and upd.tzinfo is None:

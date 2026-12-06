@@ -112,6 +112,7 @@ class NodeIn(BaseModel):
     upstream_dns: list[str]
     mtu: str = awg.DEFAULT_MTU
     block_quic_via_exits: bool = True
+    ru_direct: bool = True
     install_url: str = ""
 
 
@@ -121,7 +122,7 @@ def get_node(s: Session = Depends(get_session)):
 
 
 @router.put("/node", dependencies=admin)
-def put_node(body: NodeIn, s: Session = Depends(get_session)):
+async def put_node(body: NodeIn, s: Session = Depends(get_session)):
     cur = node_settings(s)
     try:
         net = ipaddress.ip_network(body.awg_subnet, strict=False)
@@ -138,6 +139,8 @@ def put_node(body: NodeIn, s: Session = Depends(get_session)):
     data["awg_subnet"] = str(net)
     kv_set(s, "node", {**cur, **data})
     log(s, "settings", "Изменены настройки узла")
+    if data["ru_direct"] and not cur.get("ru_direct", True) and not lists.ru_nets(s):
+        await lists.refresh_ru(s, force=True)  # just turned on: get the ranges before applying
     return {"node": node_settings(s), "apply": _auto_apply(s, "настройки узла")}
 
 

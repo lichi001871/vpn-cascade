@@ -23,6 +23,9 @@ NODE_DEFAULTS: dict[str, Any] = {
     "default_exit": None,
     # if that exit is down: True = go direct meanwhile, False = traffic stops (no leak past the exit)
     "default_exit_fallback": True,
+    # Russian sites (.ru/.рф/.su domains and Russian IP ranges) always go straight from the entry,
+    # even if a broad list or the default exit would send them abroad
+    "ru_direct": True,
     # where exit nodes download install.sh from
     "install_url": "https://github.com/lichi001871/vpn-cascade/releases/latest/download/install.sh",
 }
