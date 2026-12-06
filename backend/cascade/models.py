@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -114,3 +114,15 @@ class Event(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     kind: Mapped[str] = mapped_column(String(32))
     text: Mapped[str] = mapped_column(Text)
+
+
+class TrafficHour(Base):
+    """Bytes per hour for a client or an exit (see traffic.py). up = towards the internet, down = back."""
+    __tablename__ = "traffic_hours"
+    __table_args__ = (UniqueConstraint("hour", "kind", "ref"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    hour: Mapped[int] = mapped_column(Integer, index=True)  # unix time of the hour start (UTC)
+    kind: Mapped[str] = mapped_column(String(8))  # client | exit
+    ref: Mapped[int] = mapped_column(Integer)  # Client.id / ExitNode.id
+    up: Mapped[int] = mapped_column(BigInteger, default=0)
+    down: Mapped[int] = mapped_column(BigInteger, default=0)

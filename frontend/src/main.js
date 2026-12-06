@@ -11,6 +11,7 @@ import Rules from './views/Rules.vue'
 import Monitors from './views/Monitors.vue'
 import Settings from './views/Settings.vue'
 import Events from './views/Events.vue'
+import Traffic from './views/Traffic.vue'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -23,6 +24,7 @@ const router = createRouter({
     { path: '/monitors', component: Monitors },
     { path: '/settings', component: Settings },
     { path: '/events', component: Events },
+    { path: '/traffic', component: Traffic },
   ],
 })
 

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import awg, exits
+from . import awg, exits, traffic
 from .models import Client, ExitNode, Rule
 from .state import kv_get, node_settings, peer_of, server_side
 
@@ -279,6 +279,21 @@ def nft_conf(s: Session, comp: Compiled) -> str:
         out.append("\tchain ru_watch {\n\t\tip daddr @n_ru goto ru_syn\n\t\tip daddr @d_ru goto ru_syn\n\t}\n")
         out.append(f"\tchain ru_syn {{\n\t\t{tuple_} @syn_seen add @ru_cand {{ ip daddr . tcp dport }}\n"
                    f"\t\tupdate @syn_seen {{ {tuple_} }}\n\t}}\n")
+    # traffic of sing-box exits (VLESS, Hysteria2, Xray): sing-box dials exit N with mark ACCT_BASE+N; the
+    # connection keeps it as ct mark, so replies coming in are counted too (traffic.py reads the counters)
+    acct = sorted(e.id for e in s.scalars(select(ExitNode).where(ExitNode.enabled.is_(True))).all()
+                  if e.host and not exits.is_kernel(e.transport))
+    if acct:
+        lo_m, hi_m = traffic.ACCT_BASE, traffic.ACCT_BASE + 0xff
+        for i in acct:
+            out.append(f"\tcounter up_ex{i} {{\n\t}}\n\tcounter down_ex{i} {{\n\t}}\n")
+        out.append("\tchain acct_out {\n\t\ttype filter hook output priority mangle; policy accept;\n"
+                   f"\t\tmeta mark {lo_m:#x}-{hi_m:#x} ct mark set meta mark\n"
+                   + "".join(f'\t\tct mark {traffic.acct_mark(i):#x} counter name "up_ex{i}"\n' for i in acct)
+                   + "\t}\n")
+        out.append("\tchain acct_in {\n\t\ttype filter hook input priority mangle; policy accept;\n"
+                   + "".join(f'\t\tct mark {traffic.acct_mark(i):#x} counter name "down_ex{i}"\n' for i in acct)
+                   + "\t}\n")
     out.append(
         "\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n"
         # tproxy/check ports: only TPROXY-marked packets or the node itself (health checks over lo)
@@ -345,6 +360,10 @@ def singbox_entry_conf(s: Session, comp: Compiled) -> dict:
     for e in s.scalars(select(ExitNode).where(ExitNode.enabled.is_(True))).all():
         if e.host and not exits.is_kernel(e.transport) and exits.tag(e.id) not in used:
             outbounds.append(exits.entry_outbound(e.id, e.transport, e.host, e.port, e.params))
+    # traffic accounting: nft counts the connections sing-box opens to each exit by this mark (traffic.py)
+    for o in outbounds:
+        if o["type"] != "direct":
+            o["routing_mark"] = traffic.acct_mark(int(o["tag"][2:]))
     # local mixed proxy per exit for health checks (127.0.0.1 only)
     for o in list(outbounds):
         if o["type"] == "direct":

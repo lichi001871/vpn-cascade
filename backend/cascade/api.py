@@ -12,12 +12,12 @@ from typing import Literal
 import qrcode
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import awg, exits, lists, monitor, remote, rufallback, xraylink
+from . import awg, exits, lists, monitor, remote, rufallback, traffic, xraylink
 from .apply import apply, preview
 from .auth import COOKIE, SESSION_TTL, ensure_api_token, login, require_admin, set_admin
 from .config import settings
@@ -469,6 +469,18 @@ def patch_exit(eid: int, body: ExitPatch, s: Session = Depends(get_session)):
         log(s, "exit", "Остальной трафик снова идёт напрямую с входного узла")
     kv_set(s, "node", node)
     return {"exit": exit_out(s, e), "apply": _auto_apply(s, f"выход {e.name}")}
+
+
+@router.get("/traffic", dependencies=admin)
+def traffic_report(start: int, end: int, by: Literal["client", "exit"] = "client",
+                   step: Literal["hour", "day"] = "day", tz: int = Query(0, ge=-900, le=900),
+                   s: Session = Depends(get_session)):
+    """Bytes per hour or day for clients or exits over [start, end) (unix seconds); tz = Date.getTimezoneOffset()."""
+    if end <= start:
+        raise HTTPException(400, "Конец периода раньше начала")
+    if (end - start) / (3600 if step == "hour" else 86400) > 2000:
+        raise HTTPException(400, "Слишком длинный период для такого шага")
+    return traffic.report(s, start, end, by, step, tz)
 
 
 @router.get("/ru-via", dependencies=admin)

@@ -7,6 +7,7 @@
       <router-link to="/clients">Клиенты</router-link>
       <router-link to="/exits">Выходные узлы</router-link>
       <router-link to="/rules">Маршруты</router-link>
+      <router-link to="/traffic">Трафик</router-link>
       <router-link to="/monitors">Мониторинг</router-link>
       <router-link to="/events">Журнал</router-link>
       <router-link to="/settings">Настройки</router-link>
