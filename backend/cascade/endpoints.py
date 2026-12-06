@@ -75,6 +75,65 @@ async def router_via_client(s, e) -> str | None:
     return c.name if c else str(addr)
 
 
+IP_ECHO = "https://api.ipify.org"
+
+
+async def outward_ip(local: str) -> str | None:
+    """The address a request sent through a kernel exit comes out from."""
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=8, transport=httpx.AsyncHTTPTransport(local_address=local)) as c:
+            r = await c.get(IP_ECHO)
+        txt = r.text.strip()
+        ipaddress.ip_address(txt)
+        return txt
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def own_addresses(s) -> set[str]:
+    """Addresses traffic leaves from when it is NOT through the router: the entry itself and the other exits."""
+    from .state import node_settings
+
+    out = set()
+    node = node_settings(s)
+    rc, txt = await run("ip", "-4", "-o", "address", "show", "dev", node.get("wan_iface") or "eth0")
+    out |= {line.split()[3].split("/")[0] for line in txt.splitlines() if rc == 0 and len(line.split()) > 3}
+    hosts = [node.get("public_host") or ""] + [x.host or "" for x in s.scalars(select(ExitNode)).all()]
+    for h in hosts:
+        if h and not is_name(h):
+            out.add(h)
+    return out
+
+
+async def client_behind(s, public_ip: str) -> str | None:
+    """Name of a client of this entry connecting from the same public address (the router's own VPN connection)."""
+    from .models import Client
+
+    rc, txt = await run("awg", "show", "awg0", "endpoints")
+    if rc != 0:
+        return None
+    for line in txt.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[1].rsplit(":", 1)[0].strip("[]") == public_ip:
+            c = s.scalar(select(Client).where(Client.public_key == parts[0]))
+            if c:
+                return c.name
+    return None
+
+
+async def router_loopback(s, e) -> tuple[str, str] | None:
+    """Traffic sent through the router comes back to the entry (the router's own internet goes through a VPN
+    connection to this entry) -> (client name or "", address it came out from)."""
+    ext = await outward_ip(exits.entry_src(e))
+    if not ext or ext not in await own_addresses(s):
+        return None
+    cur = await current(exits.iface(e.id))
+    name = (await client_behind(s, cur[1])) if cur else None
+    return name or "", ext
+
+
 async def refresh(s) -> list[str]:
     """Re-point kernel exits whose server is a name. Returns the names of exits that were changed."""
     if settings.dry_run:

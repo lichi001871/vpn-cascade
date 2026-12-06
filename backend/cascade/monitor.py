@@ -126,6 +126,18 @@ async def check_exit(s: Session, e: ExitNode) -> dict:
             "должны идти через провайдера (см. «Настройка роутера»)")
     elif exits.is_kernel(e.transport):
         state, detail = await probe(PROBE_URL, local_address=exits.entry_src(e))
+        if state == "ok" and exits.is_router(e.transport):
+            from . import endpoints
+
+            back = await endpoints.router_loopback(s, e)
+            if back:
+                name, ext = back
+                loop_client = name or "VPN"
+                via = f"VPN-подключение клиента «{name}»" if name else "VPN-подключение к этому узлу"
+                state, detail = "blocked", (
+                    f"трафик через роутер возвращается на входной узел и выходит в интернет с адреса {ext}, а не с адреса "
+                    f"роутера: сам роутер ходит в интернет через {via}. Подключение выхода уже идёт через провайдера, "
+                    "осталось и трафик выхода пустить через провайдера (см. «Настройка роутера»)")
     else:
         state, detail = await probe(PROBE_URL, proxy=f"http://127.0.0.1:{check_proxy_port(e.id)}")
     new = "ok" if state == "ok" else "down"

@@ -95,7 +95,11 @@ def test_router_connected_through_a_client_tunnel(app_client, monkeypatch):
     async def probe(*a, **k):
         return "ok", "HTTP 204"
 
+    async def no_loopback(s, e):
+        return None
+
     monkeypatch.setattr(endpoints, "current", current)
+    monkeypatch.setattr(endpoints, "router_loopback", no_loopback)
     monkeypatch.setattr(monitor, "probe", probe)
     monkeypatch.setattr(monitor, "settings", dataclasses.replace(monitor.settings, dry_run=False))
     with session_scope() as s:
@@ -106,6 +110,53 @@ def test_router_connected_through_a_client_tunnel(app_client, monkeypatch):
     assert "клиента «home wifi»" in " ".join(x["text"] for x in c.get("/api/events").json())
 
     peer["ip"] = "37.188.9.57"  # fixed on the router: comes from the provider's address
+    with session_scope() as s:
+        r = asyncio.run(monitor.check_exit(s, s.get(ExitNode, e["id"])))
+    assert r["status"] == "ok"
+    assert next(x for x in c.get("/api/exits").json() if x["id"] == e["id"])["router_loop"] is None
+
+
+def test_router_traffic_coming_back(app_client, monkeypatch):
+    """The link goes over the provider, but the router's own internet (and so the exit's traffic) goes
+    through its VPN connection to this entry: it comes out from the entry or another exit."""
+    import asyncio
+    import dataclasses
+
+    from cascade import endpoints, monitor
+    from cascade.db import session_scope
+    from cascade.models import Client, ExitNode
+
+    c = app_client
+    _node(c)
+    c.post("/api/clients", json={"name": "home wifi"})
+    e = c.post("/api/exits", json={"name": "rout", "transport": "router"}).json()
+    out = {"ip": "203.0.113.10"}  # the entry's own address
+
+    async def run(*args):
+        if args[:3] == ("awg", "show", "awg0"):
+            with session_scope() as s:
+                pub = s.query(Client).first().public_key
+            return 0, f"{pub}\t37.188.9.57:42936\n"
+        if args[:2] == ("awg", "show"):
+            return 0, "PUB=\t37.188.9.57:41526\n"
+        return 0, ""
+
+    async def outward_ip(local):
+        return out["ip"]
+
+    async def probe(*a, **k):
+        return "ok", "HTTP 204"
+
+    monkeypatch.setattr(endpoints, "run", run)
+    monkeypatch.setattr(endpoints, "outward_ip", outward_ip)
+    monkeypatch.setattr(monitor, "probe", probe)
+    monkeypatch.setattr(monitor, "settings", dataclasses.replace(monitor.settings, dry_run=False))
+    with session_scope() as s:
+        r = asyncio.run(monitor.check_exit(s, s.get(ExitNode, e["id"])))
+    assert r["status"] == "down" and "с адреса 203.0.113.10" in r["detail"] and "клиента «home wifi»" in r["detail"]
+    assert next(x for x in c.get("/api/exits").json() if x["id"] == e["id"])["router_loop"] == "home wifi"
+
+    out["ip"] = "37.188.9.57"  # fixed: comes out from the router's provider
     with session_scope() as s:
         r = asyncio.run(monitor.check_exit(s, s.get(ExitNode, e["id"])))
     assert r["status"] == "ok"
