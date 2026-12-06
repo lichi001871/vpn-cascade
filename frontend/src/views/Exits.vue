@@ -321,7 +321,8 @@ async function create() {
   if (!form.value.name.trim()) return notify('Укажите имя', 'err')
   const xray = ['xray', 'amneziawg_import'].includes(form.value.transport)
   if (xray && !form.value.link.trim()) return notify('Вставьте ссылку, ключ или конфигурацию', 'err')
-  if (!xray && form.value.mode === 'ssh' && !sshValid()) return
+  const installs = !xray && form.value.transport !== 'router'  // only new servers are installed over SSH
+  if (installs && form.value.mode === 'ssh' && !sshValid()) return
   busy.value = true
   try {
     const { mode, ...body } = form.value
