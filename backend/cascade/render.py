@@ -86,7 +86,7 @@ class Compiled:
     # exit marked «Для российских сайтов» and the Russian addresses found unreachable from the entry
     # [(ip, seconds left)] that go through it
     ru_exit: str | None = None
-    ru_via: list[tuple[str, int]] = field(default_factory=list)
+    ru_via: list[tuple[str, int | None]] = field(default_factory=list)  # (ip, seconds left | None = for good)
 
     def ordered(self) -> list[Target]:
         return sorted(self.targets.values(), key=lambda t: (t.priority, t.name))
@@ -156,15 +156,16 @@ def compile_rules(s: Session) -> Compiled:
             default = ensure(e)
     ru = None
     ru_exit = None
-    ru_via: list[tuple[str, int]] = []
+    ru_via: list[tuple[str, int | None]] = []
     if node.get("ru_direct", True):
         ru = list((kv_get(s, RU_KV) or {}).get("nets") or [])
         e = pick_ru_exit(s)
         if e is not None:
             ru_exit = ensure(e)
             now = time.time()
-            ru_via = [(ip, int(v["until"] - now)) for ip, v in sorted((kv_get(s, RU_VIA_KV) or {}).items())
-                      if v.get("until", 0) - now > 60]
+            ru_via = [(ip, None if v.get("forever") else int(v["until"] - now))
+                      for ip, v in sorted((kv_get(s, RU_VIA_KV) or {}).items())
+                      if v.get("forever") or (v.get("until") or 0) - now > 60]
         elif any((x.params or {}).get("ru_fallback") for x in exits_by_id.values()):
             warnings.append("Выход «Для российских сайтов» выключен или недоступен: недоступные российские сайты пока не открываются")
     return Compiled(targets, warnings, always, default, ru, ru_exit, ru_via)
@@ -206,7 +207,7 @@ def nft_conf(s: Session, comp: Compiled) -> str:
     if comp.ru_exit:
         elems = ""
         if comp.ru_via:
-            elems = "\n\t\telements = { " + ", ".join(f"{ip} timeout {sec}s" for ip, sec in comp.ru_via) + " }"
+            elems = "\n\t\telements = { " + ", ".join(ip if sec is None else f"{ip} timeout {sec}s" for ip, sec in comp.ru_via) + " }"
         out.append(f"\tset v_ru {{\n\t\ttype ipv4_addr\n\t\tflags timeout{elems}\n\t}}\n")
         # see rufallback.py: a repeated SYN to a Russian address means nothing answered
         out.append("\tset syn_seen {\n\t\ttype ipv4_addr . inet_service . ipv4_addr . inet_service\n"

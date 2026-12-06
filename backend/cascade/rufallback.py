@@ -10,7 +10,8 @@ conntrack tools:
 
   this loop (every few seconds): takes ru_cand, tries a TCP connection to the address straight from
   the entry and through the marked exit. If only the exit gets through, the address goes into set v_ru
-  for VIA_TTL; nft sends v_ru through that exit. Entries are kept in KV so a re-apply keeps them.
+  for VIA_TTL, or for good when the node option ru_via_forever is on; nft sends v_ru through that exit.
+  Entries are kept in KV so a re-apply keeps them.
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ import time
 
 from .config import settings
 from .render import RU_VIA_KV as KV
-from .state import kv_get, kv_set, log
+from .state import kv_get, kv_set, log, node_settings
 
 VIA_TTL = 24 * 3600
 CHECK_EVERY = 5
@@ -31,10 +32,28 @@ MAX_PER_TICK = 20
 _log = logging.getLogger("cascade.rufallback")
 
 
+def alive(v: dict, now: float, margin: float = 0) -> bool:
+    return bool(v.get("forever")) or (v.get("until") or 0) - now > margin
+
+
 def active(s) -> dict[str, dict]:
-    """{ip: {"port", "exit", "since", "until"}} for entries that have not expired."""
+    """{ip: {"port", "exit", "since", "until", "forever"}} for entries that have not expired."""
     now = time.time()
-    return {ip: v for ip, v in (kv_get(s, KV) or {}).items() if v.get("until", 0) > now}
+    return {ip: v for ip, v in (kv_get(s, KV) or {}).items() if alive(v, now)}
+
+
+def set_forever(s, on: bool) -> None:
+    """Switch the option; addresses already found follow it (kept for good, or 24 hours from now)."""
+    now = time.time()
+    via = {}
+    for ip, v in active(s).items():
+        v = {k: x for k, x in v.items() if k != "forever"}
+        if on:
+            via[ip] = {**v, "forever": True, "until": None}
+        else:
+            via[ip] = {**v, "until": v.get("until") or now + VIA_TTL}
+    kv_set(s, KV, via)
+    kv_set(s, "node", {**node_settings(s), "ru_via_forever": on})
 
 
 def clear(s) -> None:
@@ -114,10 +133,11 @@ async def tick(s, checked: dict[str, float], cands: list[tuple[str, int]]) -> li
     if e is None:
         return []
     now = time.time()
+    forever = bool(node_settings(s).get("ru_via_forever"))
     via = kv_get(s, KV) or {}
     added = []
     for ip, port in cands[:MAX_PER_TICK]:
-        if now - checked.get(ip, 0) < RECHECK_AFTER or via.get(ip, {}).get("until", 0) > now:
+        if now - checked.get(ip, 0) < RECHECK_AFTER or alive(via.get(ip, {}), now):
             continue
         checked[ip] = now
         if await tcp_ok(ip, port):
@@ -126,12 +146,17 @@ async def tick(s, checked: dict[str, float], cands: list[tuple[str, int]]) -> li
             log(s, "ru", f"Российский адрес {ip}:{port} не открывается ни с входного узла, ни через выход {e.name}")
             s.commit()  # don't hold the write lock while the next address is probed
             continue
-        via[ip] = {"port": port, "exit": e.id, "since": now, "until": now + VIA_TTL}
+        if forever:
+            via[ip] = {"port": port, "exit": e.id, "since": now, "until": None, "forever": True}
+        else:
+            via[ip] = {"port": port, "exit": e.id, "since": now, "until": now + VIA_TTL}
         added.append(ip)
         if not settings.dry_run:
-            await _nft("add", "element", "inet", "cascade", "v_ru", "{", f"{ip} timeout {VIA_TTL}s", "}")
-        log(s, "ru", f"Российский адрес {ip}:{port} не открывается с входного узла — на 24 ч идёт через выход {e.name}")
-        kv_set(s, KV, {k: v for k, v in via.items() if v.get("until", 0) > now})
+            await _nft("add", "element", "inet", "cascade", "v_ru", "{",
+                       ip if forever else f"{ip} timeout {VIA_TTL}s", "}")
+        log(s, "ru", f"Российский адрес {ip}:{port} не открывается с входного узла — "
+                     f"{'теперь всегда' if forever else 'на 24 ч'} идёт через выход {e.name}")
+        kv_set(s, KV, {k: v for k, v in via.items() if alive(v, now)})
         s.commit()
     return added
 

@@ -103,3 +103,50 @@ def test_parse_candidates():
         {"concat": ["5.1.1.1", 80]},
     ]}}]}
     assert rufallback.parse_candidates(data) == [("77.241.16.23", 443), ("5.1.1.1", 80)]
+
+
+def test_forever_option(app_client, monkeypatch):
+    c = app_client
+    eid = _setup(c, monkeypatch)
+    assert c.get("/api/node").json()["ru_via_forever"] is False
+
+    async def tcp_ok(ip, port, local=None):
+        return False
+
+    async def via_ok(e, ip, port):
+        return True
+
+    monkeypatch.setattr(rufallback, "tcp_ok", tcp_ok)
+    monkeypatch.setattr(rufallback, "via_exit_ok", via_ok)
+    with session_scope() as s:  # found while the option is off: 24 hours
+        asyncio.run(rufallback.tick(s, {}, [("77.241.16.23", 443)]))
+    assert "77.241.16.23 timeout" in c.get("/api/preview").json()["nft"]
+
+    # switching on keeps what was already found for good
+    r = c.put("/api/ru-via/mode", json={"forever": True})
+    assert r.status_code == 200 and c.get("/api/node").json()["ru_via_forever"] is True
+    with session_scope() as s:  # and new finds are for good too
+        asyncio.run(rufallback.tick(s, {}, [("5.2.2.2", 443)]))
+    via = {v["ip"]: v for v in c.get("/api/ru-via").json()}
+    assert via["77.241.16.23"]["forever"] and via["5.2.2.2"]["forever"] and via["5.2.2.2"]["until"] is None
+    nft = c.get("/api/preview").json()["nft"]
+    assert "elements = { 5.2.2.2, 77.241.16.23 }" in nft and "timeout 86" not in nft
+    ev = " ".join(x["text"] for x in c.get("/api/events").json())
+    assert "5.2.2.2:443 не открывается с входного узла — теперь всегда идёт через выход home" in ev
+
+    # saving the node settings page must not reset the option
+    c.put("/api/node", json=c.get("/api/node").json())
+    assert c.get("/api/node").json()["ru_via_forever"] is True
+
+    # long after: still there
+    real = time.time
+    monkeypatch.setattr(rufallback.time, "time", lambda: real() + 400 * 86400)
+    with session_scope() as s:
+        assert set(rufallback.active(s)) == {"5.2.2.2", "77.241.16.23"}
+    monkeypatch.setattr(rufallback.time, "time", real)
+
+    # switching off: 24 hours from now, then re-checked
+    c.put("/api/ru-via/mode", json={"forever": False})
+    via = c.get("/api/ru-via").json()
+    assert all(not v.get("forever") and v["until"] > time.time() + 86000 for v in via) and len(via) == 2
+    assert "5.2.2.2 timeout" in c.get("/api/preview").json()["nft"]

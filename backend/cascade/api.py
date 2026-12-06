@@ -477,6 +477,19 @@ def ru_via_list(s: Session = Depends(get_session)):
     return sorted(out, key=lambda x: -x["since"])
 
 
+class RuViaMode(BaseModel):
+    forever: bool
+
+
+@router.put("/ru-via/mode", dependencies=admin)
+def ru_via_mode(body: RuViaMode, s: Session = Depends(get_session)):
+    """Addresses found through the «Для российских сайтов» exit: keep them there for good or for 24 hours."""
+    rufallback.set_forever(s, body.forever)
+    log(s, "ru", "Недоступные российские адреса теперь " + ("всегда идут через выход" if body.forever
+                                                          else "идут через выход 24 часа, потом проверяются заново"))
+    return {"forever": body.forever, "apply": _auto_apply(s, "российские адреса через выход")}
+
+
 @router.delete("/ru-via", dependencies=admin)
 def ru_via_clear(ip: str | None = None, s: Session = Depends(get_session)):
     """Forget one address (?ip=) or all: they go direct again and are re-checked when they fail."""

@@ -26,6 +26,9 @@ NODE_DEFAULTS: dict[str, Any] = {
     # Russian sites (.ru/.рф/.su domains and Russian IP ranges) always go straight from the entry,
     # even if a broad list or the default exit would send them abroad
     "ru_direct": True,
+    # Russian addresses that opened only through the «Для российских сайтов» exit: keep them there for good
+    # (True) or for 24 hours, then re-check (False)
+    "ru_via_forever": False,
     # where exit nodes download install.sh from
     "install_url": "https://github.com/lichi001871/vpn-cascade/releases/latest/download/install.sh",
 }

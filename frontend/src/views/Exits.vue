@@ -43,13 +43,17 @@
   <div v-if="exits.some((e) => e.ru_fallback)" class="card">
     <div class="row"><h2>Российские сайты через выход</h2><span class="spacer" />
       <button v-if="ruVia.length" @click="clearRuVia()">Сбросить все</button></div>
-    <p class="muted small">Адреса, которые не открылись с входного узла, но открылись через выход «Для российских сайтов».
-      Они идут через выход 24 часа, потом снова напрямую и при неудаче проверяются заново.</p>
+    <p class="muted small">Адреса, которые не открылись с входного узла, но открылись через выход «Для российских сайтов».</p>
+    <label class="check"><input type="checkbox" :checked="ruForever" @change="setRuForever($event.target.checked)" />
+      Всегда открывать их через выход</label>
+    <p class="muted small" style="margin: 2px 0 8px 24px">{{ ruForever
+      ? 'Найденный адрес остаётся за выходом навсегда, пока вы его не сбросите.'
+      : 'Выключено: адрес идёт через выход 24 часа, потом снова напрямую и при неудаче проверяется заново.' }}</p>
     <table v-if="ruVia.length">
       <tr><th>Адрес</th><th>Выход</th><th>С</th><th>До</th><th></th></tr>
       <tr v-for="v in ruVia" :key="v.ip">
         <td><code>{{ v.ip }}:{{ v.port }}</code></td><td>{{ v.exit_name }}</td>
-        <td class="muted small">{{ fmtDate(v.since * 1000) }}</td><td class="muted small">{{ fmtDate(v.until * 1000) }}</td>
+        <td class="muted small">{{ fmtDate(v.since * 1000) }}</td><td class="muted small">{{ v.forever ? 'навсегда' : fmtDate(v.until * 1000) }}</td>
         <td style="text-align: right"><button @click="clearRuVia(v.ip)">Сбросить</button></td>
       </tr>
     </table>
@@ -271,6 +275,7 @@ const job = ref(null)
 const settingsFor = ref(null)
 const settingsForm = ref({})
 const ruVia = ref([])
+const ruForever = ref(false)
 const busy = ref(false)
 const logEl = ref(null)
 const ssh = ref(blankSsh())
@@ -297,7 +302,10 @@ function sshValid() {
 
 async function load() {
   exits.value = await api('exits')
-  if (!routerHost.value && exits.value.some((e) => e.router)) routerHost.value = (await api('node')).public_host
+  const needNode = (!routerHost.value && exits.value.some((e) => e.router)) || exits.value.some((e) => e.ru_fallback)
+  const node = needNode ? await api('node') : null
+  if (node && !routerHost.value) routerHost.value = node.public_host
+  if (node) ruForever.value = !!node.ru_via_forever
   ruVia.value = exits.value.some((e) => e.ru_fallback) ? await api('ru-via') : []
 }
 function openNew() {
@@ -394,6 +402,10 @@ function retry() {
   const e = exits.value.find((x) => x.id === job.value.exit_id)
   job.value = null
   if (e) openSsh(e)
+}
+async function setRuForever(on) {
+  await api('ru-via/mode', { method: 'PUT', body: { forever: on } })
+  await load()
 }
 async function clearRuVia(ip) {
   await api('ru-via' + (ip ? '?ip=' + encodeURIComponent(ip) : ''), { method: 'DELETE' })
