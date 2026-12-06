@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import awg, exits, lists, monitor
+from . import awg, exits, lists, monitor, remote
 from .apply import apply, preview
 from .auth import COOKIE, SESSION_TTL, ensure_api_token, login, require_admin, set_admin
 from .config import settings
@@ -282,7 +282,7 @@ def join_command(s: Session, e: ExitNode) -> str:
 def exit_out(s: Session, e: ExitNode) -> dict:
     return {"id": e.id, "name": e.name, "host": e.host, "transport": e.transport, "port": e.port,
             "sni": e.params.get("sni", ""), "enabled": e.enabled, "status": e.status, "latency_ms": e.latency_ms,
-            "joined_at": e.joined_at, "last_seen": e.last_seen,
+            "joined_at": e.joined_at, "last_seen": e.last_seen, "installing": remote.running(e.id),
             "join_command": join_command(s, e) if e.join_token else None}
 
 
@@ -363,6 +363,43 @@ def delete_exit(eid: int, s: Session = Depends(get_session)):
 async def check_exit(eid: int, s: Session = Depends(get_session)):
     e = _exit(s, eid)
     return await monitor.check_exit(s, e)
+
+
+class InstallIn(BaseModel):
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(default=22, ge=1, le=65535)
+    user: str = Field(default="root", min_length=1, max_length=64)
+    password: str = Field(default="", max_length=1024)
+    private_key: str = Field(default="", max_length=20000)
+
+
+@router.post("/exits/{eid}/install", dependencies=admin)
+async def install_exit(eid: int, body: InstallIn, s: Session = Depends(get_session)):
+    """Install the exit over SSH. Credentials live only in memory while the job runs."""
+    e = _exit(s, eid)
+    if remote.running(eid):
+        raise HTTPException(409, "Установка уже идёт")
+    if not body.password and not body.private_key.strip():
+        raise HTTPException(400, "Укажите пароль или SSH-ключ")
+    host = body.host.strip()
+    if any(c in host for c in " /@"):
+        raise HTTPException(400, "Адрес сервера: IP или имя без логина и порта")
+    if not e.join_token:  # already joined: reinstall with a fresh one-time token
+        e.join_token = secrets.token_urlsafe(24)
+    token = e.join_token
+    target = f"{body.user}@{host}"
+    log(s, "exit", f"Установка выхода {e.name} по SSH на {target} запущена")
+    s.commit()  # the exit calls /api/join with this token while the job runs
+    job = remote.start(eid, target, host, body.port, body.user.strip(), body.password, body.private_key, token)
+    return job.as_dict()
+
+
+@router.get("/exits/{eid}/install", dependencies=admin)
+def install_status(eid: int):
+    job = remote.JOBS.get(eid)
+    if job is None:
+        raise HTTPException(404, "Установка не запускалась")
+    return job.as_dict()
 
 
 class JoinIn(BaseModel):

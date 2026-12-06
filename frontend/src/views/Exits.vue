@@ -10,7 +10,8 @@
         <td><code v-if="e.host">{{ e.host }}:{{ e.port }}</code><span v-else class="muted">не подключён</span></td>
         <td>{{ NAMES[e.transport] || e.transport }}<div class="muted small">{{ e.sni }}</div></td>
         <td>
-          <span v-if="!e.enabled" class="badge">выключен</span>
+          <span v-if="e.installing" class="badge warn">устанавливается</span>
+          <span v-else-if="!e.enabled" class="badge">выключен</span>
           <span v-else class="badge" :class="{ ok: e.status === 'ok', err: e.status === 'down' }">
             {{ { ok: 'работает', down: 'недоступен', pending: 'ожидает' }[e.status] || e.status }}
           </span>
@@ -18,9 +19,12 @@
         </td>
         <td class="muted small">{{ fmtDate(e.last_seen) }}</td>
         <td class="row" style="justify-content: flex-end">
-          <button v-if="e.join_command" @click="joinFor = e">Команда установки</button>
+          <button v-if="e.installing" @click="showJob(e)">Ход установки</button>
+          <button v-else @click="openSsh(e)" :title="e.host ? 'Переустановить на этом или другом сервере' : 'Подключиться к серверу по SSH и установить'">
+            {{ e.host ? 'Переустановить' : 'Установить по SSH' }}
+          </button>
+          <button v-if="e.join_command" @click="joinFor = e">Команда вручную</button>
           <button v-if="e.host" @click="check(e)">Проверить</button>
-          <button v-if="e.host" @click="rejoin(e)" title="Новая команда установки, например для переезда на другой VPS">Переустановить</button>
           <button @click="toggle(e)">{{ e.enabled ? 'Выключить' : 'Включить' }}</button>
           <button class="danger" @click="del(e)">Удалить</button>
         </td>
@@ -29,6 +33,7 @@
     </table>
   </div>
 
+  <!-- new exit -->
   <div v-if="form" class="modal-bg" @click.self="form = null">
     <div class="modal">
       <h2>Новый выходной узел</h2>
@@ -41,7 +46,53 @@
       <p v-if="form.transport === 'amneziawg'" class="muted small">Тот же протокол, что у клиентов: свои ключи и параметры маскировки для каждого выхода. Трафик идёт через ядро, без sing-box, поэтому это самый быстрый вариант. На выходе нужен KVM, на OpenVZ/LXC модуль ядра не загрузится.</p>
       <label class="f"><span>Порт на выходе (пусто — по умолчанию: 443 для VLESS, 8443 для Hysteria2, случайный для AmneziaWG)</span><input v-model.number="form.port" type="number" /></label>
       <label v-if="form.transport !== 'amneziawg'" class="f"><span>SNI (сайт для маскировки; пусто — по умолчанию)</span><input v-model="form.sni" placeholder="www.microsoft.com" /></label>
-      <div class="row"><button class="primary" @click="create">Создать</button><button @click="form = null">Отмена</button></div>
+
+      <h3>Сервер выхода</h3>
+      <div class="row" style="margin-bottom: 10px">
+        <button :class="{ primary: form.mode === 'ssh' }" @click="form.mode = 'ssh'">Установить автоматически</button>
+        <button :class="{ primary: form.mode === 'manual' }" @click="form.mode = 'manual'">Выполню команду сам</button>
+      </div>
+      <SshFields v-if="form.mode === 'ssh'" :ssh="ssh" />
+      <p v-else class="muted small">Панель покажет одноразовую команду, её нужно выполнить на сервере под root.</p>
+
+      <div class="row">
+        <button class="primary" :disabled="busy" @click="create">{{ form.mode === 'ssh' ? 'Создать и установить' : 'Создать' }}</button>
+        <button @click="form = null">Отмена</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- install an existing exit over SSH -->
+  <div v-if="sshFor" class="modal-bg" @click.self="sshFor = null">
+    <div class="modal">
+      <h2>Установка выхода «{{ sshFor.name }}» по SSH</h2>
+      <p v-if="sshFor.host" class="muted small">Выход сейчас подключён с адреса {{ sshFor.host }}. После установки на сервер, указанный ниже, он заменит прежний.</p>
+      <SshFields :ssh="ssh" />
+      <div class="row">
+        <button class="primary" :disabled="busy" @click="install(sshFor)">Установить</button>
+        <button @click="sshFor = null">Отмена</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- progress -->
+  <div v-if="job" class="modal-bg" @click.self="closeJob">
+    <div class="modal">
+      <h2>Установка выхода «{{ job.name }}»</h2>
+      <p>
+        <span class="badge" :class="{ ok: job.state === 'ok', err: job.state === 'error', warn: job.state === 'running' }">
+          {{ { running: 'идёт установка', ok: 'готово', error: 'ошибка' }[job.state] }}
+        </span>
+        <span class="muted small"> {{ job.target }}</span>
+      </p>
+      <p v-if="job.state === 'running'" class="muted small">Обычно занимает 2–5 минут: на сервер ставятся пакеты, а для AmneziaWG ещё собирается модуль ядра. Окно можно закрыть, установка продолжится.</p>
+      <p v-if="job.error" class="err">{{ job.error }}</p>
+      <pre ref="logEl">{{ (job.log || []).join('\n') }}</pre>
+      <p v-if="job.host_key" class="muted small">Ключ сервера: <code>{{ job.host_key }}</code></p>
+      <div class="row">
+        <button v-if="job.state === 'error'" @click="retry">Повторить</button>
+        <button class="primary" @click="closeJob">{{ job.state === 'running' ? 'Свернуть' : 'Закрыть' }}</button>
+      </div>
     </div>
   </div>
 
@@ -57,37 +108,158 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { defineComponent, h, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { api, fmtDate, notify } from '../api'
+
+const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1' }
+
+// SSH connection fields, shared by "new exit" and "install existing"
+const SshFields = defineComponent({
+  props: { ssh: Object },
+  setup(props) {
+    const field = (label, key, attrs = {}) =>
+      h('label', { class: 'f' }, [h('span', label), h('input', {
+        value: props.ssh[key], onInput: (ev) => (props.ssh[key] = attrs.type === 'number' ? Number(ev.target.value) : ev.target.value), ...attrs,
+      })])
+    return () => h('div', [
+      h('div', { class: 'row', style: 'align-items: flex-end' }, [
+        h('div', { style: 'flex: 3' }, [field('Адрес сервера (IP или имя)', 'host', { placeholder: '203.0.113.20', autocomplete: 'off' })]),
+        h('div', { style: 'flex: 1' }, [field('Порт SSH', 'port', { type: 'number' })]),
+      ]),
+      field('Логин', 'user', { autocomplete: 'off' }),
+      h('div', { class: 'row', style: 'margin-bottom: 10px' }, [
+        h('button', { class: { primary: !props.ssh.useKey }, onClick: () => (props.ssh.useKey = false) }, 'Пароль'),
+        h('button', { class: { primary: props.ssh.useKey }, onClick: () => (props.ssh.useKey = true) }, 'SSH-ключ'),
+      ]),
+      props.ssh.useKey
+        ? h('label', { class: 'f' }, [h('span', 'Закрытый ключ (OpenSSH или PEM)'), h('textarea', {
+          value: props.ssh.private_key, rows: 5, style: 'width: 100%; font-family: monospace; font-size: 12px',
+          placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----', onInput: (ev) => (props.ssh.private_key = ev.target.value),
+        })])
+        : null,
+      field(props.ssh.useKey ? 'Пароль ключа (если есть)' : 'Пароль', 'password', { type: 'password', autocomplete: 'new-password' }),
+      h('p', { class: 'muted small' },
+        'Нужен root или пользователь с sudo. Пароль и ключ не сохраняются: панель держит их в памяти только на время установки. ' +
+        'Сервер: Ubuntu 22.04/24.04 или Debian 12, KVM.'),
+    ])
+  },
+})
 
 const exits = ref([])
 const transports = ref({})
 const form = ref(null)
+const sshFor = ref(null)
 const joinFor = ref(null)
-const NAMES = { vless_reality: 'VLESS + Reality', hysteria2: 'Hysteria2', amneziawg: 'AmneziaWG 3.1' }
+const job = ref(null)
+const busy = ref(false)
+const logEl = ref(null)
+const ssh = ref(blankSsh())
+let timer = null
+
+function blankSsh() {
+  return { host: '', port: 22, user: 'root', password: '', private_key: '', useKey: false }
+}
+function sshBody() {
+  const s = ssh.value
+  return { host: s.host.trim(), port: s.port || 22, user: s.user.trim() || 'root', password: s.password,
+    private_key: s.useKey ? s.private_key : '' }
+}
+function forgetSecrets() {
+  ssh.value.password = ''
+  ssh.value.private_key = ''
+}
+function sshValid() {
+  const s = ssh.value
+  if (!s.host.trim()) { notify('Укажите адрес сервера', 'err'); return false }
+  if (!s.password && !(s.useKey && s.private_key.trim())) { notify('Укажите пароль или SSH-ключ', 'err'); return false }
+  return true
+}
 
 async function load() {
   exits.value = await api('exits')
 }
 function openNew() {
-  form.value = { name: '', transport: 'vless_reality', port: null, sni: '' }
+  ssh.value = blankSsh()
+  form.value = { name: '', transport: 'amneziawg', port: null, sni: '', mode: 'ssh' }
+}
+function openSsh(e) {
+  const keep = ssh.value
+  ssh.value = { ...blankSsh(), host: e.host || '', port: keep.port || 22, user: keep.user || 'root' }
+  sshFor.value = e
 }
 async function create() {
-  const body = { ...form.value }
-  if (!body.port) delete body.port
-  const e = await api('exits', { method: 'POST', body })
-  form.value = null
+  if (!form.value.name.trim()) return notify('Укажите имя', 'err')
+  if (form.value.mode === 'ssh' && !sshValid()) return
+  busy.value = true
+  try {
+    const { mode, ...body } = form.value
+    if (!body.port) delete body.port
+    if (body.transport === 'amneziawg') delete body.sni
+    const e = await api('exits', { method: 'POST', body })
+    form.value = null
+    await load()
+    if (mode === 'ssh') await startInstall(e)
+    else joinFor.value = e
+  } finally {
+    busy.value = false
+  }
+}
+async function install(e) {
+  if (!sshValid()) return
+  busy.value = true
+  try {
+    await startInstall(e)
+    sshFor.value = null
+  } finally {
+    busy.value = false
+  }
+}
+async function startInstall(e) {
+  try {
+    const j = await api(`exits/${e.id}/install`, { method: 'POST', body: sshBody() })
+    job.value = { ...j, name: e.name }
+  } finally {
+    forgetSecrets()
+  }
   await load()
-  joinFor.value = e
+  poll()
+}
+async function showJob(e) {
+  job.value = { ...(await api(`exits/${e.id}/install`)), name: e.name }
+  poll()
+}
+function poll() {
+  clearTimeout(timer)
+  if (!job.value || job.value.state !== 'running') return
+  timer = setTimeout(async () => {
+    if (!job.value) return
+    try {
+      const j = await api(`exits/${job.value.exit_id}/install`)
+      const atBottom = !logEl.value || logEl.value.scrollTop + logEl.value.clientHeight >= logEl.value.scrollHeight - 20
+      job.value = { ...j, name: job.value.name }
+      if (atBottom) nextTick(() => logEl.value && (logEl.value.scrollTop = logEl.value.scrollHeight))
+      if (j.state !== 'running') {
+        await load()
+        notify(j.state === 'ok' ? `Выход «${job.value.name}» установлен` : `Установка не удалась: ${j.error}`, j.state === 'ok' ? 'ok' : 'err')
+      }
+    } catch {}
+    poll()
+  }, 2000)
+}
+function closeJob() {
+  clearTimeout(timer)
+  job.value = null
+  load()
+}
+function retry() {
+  const e = exits.value.find((x) => x.id === job.value.exit_id)
+  job.value = null
+  if (e) openSsh(e)
 }
 async function check(e) {
   const r = await api(`exits/${e.id}/check`, { method: 'POST' })
   notify(`${e.name}: ${r.status}${r.latency_ms ? ', ' + r.latency_ms + ' мс' : ''} — ${r.detail}`, r.status === 'ok' ? 'ok' : 'warn')
   await load()
-}
-async function rejoin(e) {
-  if (!confirm(`Создать новую команду установки для «${e.name}»? Старый узел продолжит работать до переустановки.`)) return
-  joinFor.value = await api(`exits/${e.id}/rejoin`, { method: 'POST' })
 }
 async function toggle(e) {
   await api(`exits/${e.id}`, { method: 'PATCH', body: { enabled: !e.enabled } })
@@ -106,4 +278,5 @@ onMounted(async () => {
   transports.value = await api('exits/transports')
   await load()
 })
+onUnmounted(() => clearTimeout(timer))
 </script>

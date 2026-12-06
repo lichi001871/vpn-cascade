@@ -5,3 +5,4 @@ cryptography>=42
 itsdangerous>=2.1
 httpx[socks]>=0.27
 qrcode[pil]>=7.4
+asyncssh>=2.14
